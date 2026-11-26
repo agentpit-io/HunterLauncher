@@ -62,16 +62,122 @@ pub fn decode_output(bytes: &[u8]) -> String {
 
 /// [`decode_output`] 的**纯函数**版：代码页由调用方给。
 ///
-/// 拆出来只为一件事 —— 让「给一段 GBK 字节流，断言解出来是中文」这条单测
-/// 能在 Linux 上跑。我们手上一台 Windows 都没有，
+/// 拆出来只为一件事 —— 让「给一段 GBK / UTF-16LE 字节流，断言解出来是中文且不含 `\0`」
+/// 这条单测能在 Linux 上跑。我们手上一台 Windows 都没有，
 /// 把这段逻辑关进 `cfg(windows)` 就等于永远不测它。
+///
+/// ## 为什么要识别 UTF-16LE 并过滤 `\0`
+///
+/// Windows 上 `wsl.exe`（`wsl --status` / `wsl -l -v` / `wsl --install`）无论控制台
+/// 代码页是什么，都会直接往管道吐 **不带 BOM 的 UTF-16LE**（每个 ASCII 字符后面跟一个 `0x00`）。
+///
+/// * 纯英文的 UTF-16LE（如 `"Default Version: 2\r\n"`）因为每个字节都 `< 0x80`，
+///   `std::str::from_utf8` 会**直接放行**，产出一串夹满 `\0` 的字符串；
+/// * 含中文的 UTF-16LE（如 `"默认版本: 2\r\n"`）进到 GBK 分支后，中文字节对被当成 GBK 乱码，
+///   而冒号、空格、数字、换行对应的 `0x00` 照样原封不动留在字符串里。
+///
+/// 这些 `\0` 写进 `launcher.log` 后，用户点「一键上传日志」把 JSON 发到
+/// `POST /api/v1/launcher/logs`，服务端 PostgreSQL `TEXT` 列拒绝 `0x00`
+/// （`code: "22021", invalid byte sequence for encoding "UTF8": 0x00`），整次上传报 HTTP 500。
 pub fn decode_console(bytes: &[u8], codepage: Option<u32>) -> String {
+    let mut s = decode_console_raw(bytes, codepage);
+    if s.contains('\0') {
+        s.retain(|c| c != '\0');
+    }
+    s
+}
+
+fn decode_console_raw(bytes: &[u8], codepage: Option<u32>) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    // 1. 带 BOM 的 UTF-16LE / UTF-16BE
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return encoding_rs::UTF_16LE
+            .decode_without_bom_handling(rest)
+            .0
+            .into_owned();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return encoding_rs::UTF_16BE
+            .decode_without_bom_handling(rest)
+            .0
+            .into_owned();
+    }
+    // 2. 不带 BOM 的 UTF-16LE（Windows `wsl.exe` 管道输出的典型形态）
+    if let Some(decoded) = try_decode_utf16le_bomless(bytes) {
+        return decoded;
+    }
+    // 3. 标准 UTF-8
     if let Ok(s) = std::str::from_utf8(bytes) {
         return s.to_string();
     }
+    // 4. 控制台代码页（中文 Windows 为 936/GBK）或 UTF-8 lossy 兜底
     match codepage.and_then(encoding_of_codepage) {
         Some(enc) => enc.decode(bytes).0.into_owned(),
         None => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+/// 识别并解码不带 BOM 的 UTF-16LE 字节流。
+///
+/// 兼顾两种输入形态：
+/// 1. `run` / `run_timeout` 整段读进来的完整输出（偶数字节，如 `[..., 0x0D, 0x00, 0x0A, 0x00]`）；
+/// 2. `run_streaming` 按 `read_until(b'\n')` 切出来的单行（首行去掉 `0x0A` 后末尾可能剩 `[..., 0x0D, 0x00]`，
+///    后续行若前一行 `0x0A 0x00` 的高字节 `0x00` 留在开头则会出现前导 `0x00`）。
+fn try_decode_utf16le_bomless(bytes: &[u8]) -> Option<String> {
+    if !bytes.contains(&0) || bytes.len() < 2 {
+        return None;
+    }
+    // 若首字节是前一行 UTF-16LE `\n` (`0x0A 0x00`) 残留的 `0x00`，先对齐到偶数字节边界
+    let aligned = if bytes[0] == 0 && bytes.len() >= 3 && looks_like_utf16le_pairs(&bytes[1..]) {
+        &bytes[1..]
+    } else if looks_like_utf16le_pairs(bytes) {
+        bytes
+    } else {
+        return None;
+    };
+    let even_len = aligned.len() & !1;
+    if even_len == 0 {
+        return None;
+    }
+    let (cow, _) = encoding_rs::UTF_16LE.decode_without_bom_handling(&aligned[..even_len]);
+    let mut out = cow.into_owned();
+    while matches!(out.chars().next_back(), Some('\r')) {
+        out.pop();
+    }
+    Some(out)
+}
+
+fn looks_like_utf16le_pairs(b: &[u8]) -> bool {
+    let total = b.len() / 2;
+    if total == 0 {
+        return false;
+    }
+    let mut odd_zeros = 0usize;
+    let mut even_zeros = 0usize;
+    let mut nul_pairs = 0usize;
+    for chunk in b.chunks_exact(2) {
+        let (lo, hi) = (chunk[0], chunk[1]);
+        match (lo, hi) {
+            (0, 0) => nul_pairs += 1,
+            (0, _) => even_zeros += 1,
+            (_, 0) => odd_zeros += 1,
+            _ => {}
+        }
+    }
+    if odd_zeros == 0 || even_zeros > 0 || nul_pairs > 0 {
+        return false;
+    }
+    // 若整段能过 UTF-8 校验，说明里面没有任何 >=0x80 的高字节：
+    // 真 UTF-16LE 在这种情况下每个码元都必然是 ASCII（即 `hi == 0` 的比例接近 100%）；
+    // 而普通 UTF-8 文本偶然末尾带一个 `\0`（如 `"hello world\0"`）只有 1 个 odd_zero，不能误判成 UTF-16LE。
+    if std::str::from_utf8(b).is_ok() {
+        odd_zeros * 2 >= total && (total == 1 || odd_zeros >= 2)
+    } else {
+        // 含非 ASCII 码元（如中文 UTF-16LE 混排英文/冒号/空格/数字/CRLF），UTF-8 校验必不过，
+        // 且所有 0x00 都精准落在奇数位（hi == 0, even_zeros == 0）
+        true
     }
 }
 
@@ -463,6 +569,15 @@ pub fn run_streaming(
                     Ok(0) => break,
                     Ok(_) => {}
                     Err(_) => break,
+                }
+                // UTF-16LE 下的 `\n` 是 `[0x0A, 0x00]`，`read_until(b'\n')` 停在 `0x0A`，
+                // 紧跟的 `0x00` 若留在缓冲区里会让下一行整体错位 1 字节。
+                if buf.contains(&0) {
+                    if let Ok(peek) = reader.fill_buf() {
+                        if peek.first() == Some(&0) {
+                            reader.consume(1);
+                        }
+                    }
                 }
                 while matches!(buf.last(), Some(b'\n') | Some(b'\r')) {
                     buf.pop();
@@ -1022,6 +1137,65 @@ mod tests {
             return;
         }
         assert_eq!(ansi_codepage(), None);
+    }
+
+    /// Windows 上 `wsl.exe --status` 吐的是**不带 BOM 的 UTF-16LE**。
+    ///
+    /// 真实事故：含 `\0` 的输出进了日志，一键上传日志到 PostgreSQL 触发
+    /// `code: "22021", message: "invalid byte sequence for encoding \"UTF8\": 0x00"`（HTTP 500）。
+    /// 这里同时测：
+    /// 1. 不带 BOM 的中英混排 UTF-16LE（`默认分发: Ubuntu\r\n默认版本: 2`）
+    /// 2. 不带 BOM 的纯英文 UTF-16LE（`Default Version: 2` —— 原先 `std::str::from_utf8` 会直接放行并留下满串 `\0`）
+    /// 3. 带 BOM (`FF FE` / `FE FF`) 的 UTF-16
+    /// 4. `run_streaming` 按 `read_until(b'\n')` 切行时前一行残留前导 `0x00` 的对齐恢复
+    /// 5. 普通 UTF-8 末尾偶发夹带 `\0` 时不会误判成 UTF-16LE，且 `\0` 被彻底剥除
+    #[test]
+    fn utf16le_的_wsl_输出要正确解码且绝不含空字节() {
+        let to_utf16le = |s: &str| -> Vec<u8> {
+            s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
+        };
+
+        // ① 不带 BOM 的中英混排 wsl --status
+        let cn = "默认分发: Ubuntu\r\n默认版本: 2";
+        let cn_bytes = to_utf16le(cn);
+        for cp in [Some(936), Some(65001), None] {
+            let decoded = decode_console(&cn_bytes, cp);
+            assert_eq!(decoded, cn, "cp={cp:?} 下应还原中文 UTF-16LE");
+            assert!(!decoded.contains('\0'), "解码结果绝不允许残留 \\0");
+        }
+
+        // ② 不带 BOM 的纯英文 wsl --status（原先 std::str::from_utf8 会放行）
+        let en = "Default Distribution: Ubuntu\r\nDefault Version: 2";
+        let en_bytes = to_utf16le(en);
+        assert!(
+            std::str::from_utf8(&en_bytes).is_ok(),
+            "前置确认：纯 ASCII 的 UTF-16LE 本身是合法的 UTF-8（含 0x00）"
+        );
+        let decoded_en = decode_console(&en_bytes, Some(936));
+        assert_eq!(decoded_en, en);
+        assert!(!decoded_en.contains('\0'));
+
+        // ③ 带 BOM 的 UTF-16LE 与 UTF-16BE
+        let mut with_le_bom = vec![0xFF, 0xFE];
+        with_le_bom.extend_from_slice(&cn_bytes);
+        assert_eq!(decode_console(&with_le_bom, Some(936)), cn);
+
+        let mut with_be_bom = vec![0xFE, 0xFF];
+        with_be_bom.extend(cn.encode_utf16().flat_map(|u| u.to_be_bytes()));
+        assert_eq!(decode_console(&with_be_bom, Some(936)), cn);
+
+        // ④ read_until(b'\n') 切行后第二行开头带一个前一行 \n (0x0A 0x00) 留下的 0x00
+        let mut misaligned = vec![0x00];
+        misaligned.extend_from_slice(&to_utf16le("适用于 Linux 的 Windows 子系统: 2.3.26\r"));
+        let decoded_mis = decode_console(&misaligned, Some(936));
+        assert_eq!(decoded_mis, "适用于 Linux 的 Windows 子系统: 2.3.26");
+        assert!(!decoded_mis.contains('\0'));
+
+        // ⑤ 普通 UTF-8 偶发夹带 \0 时不能被误当成 UTF-16LE 解成乱码，且 \0 必须被剥净
+        let utf8_with_nul = b"docker version 29.5.2\0";
+        let decoded_utf8 = decode_console(utf8_with_nul, Some(936));
+        assert_eq!(decoded_utf8, "docker version 29.5.2");
+        assert!(!decoded_utf8.contains('\0'));
     }
 
     /// **一行不是合法 UTF-8，不许把整条流读断**（I16 · P0-3）。

@@ -127,6 +127,9 @@ pub fn build_body(sections: &[Section], include: &[String]) -> String {
         }
         out.push('\n');
     }
+    if out.contains('\0') {
+        out.retain(|c| c != '\0');
+    }
     out
 }
 
@@ -306,18 +309,25 @@ struct Request {
     meta: serde_json::Value,
 }
 
-/// 造请求体。抽出来是为了单测能直接考它（字段齐不齐、有没有 key 明文）。
+/// 造请求体。抽出来是为了单测能直接考它（字段齐不齐、有没有 key 明文、有没有 `\0` 空字节）。
 pub fn build_request(cfg: &LauncherConfig, p: &Preview) -> serde_json::Value {
+    let strip_nul = |s: &str| -> String {
+        if s.contains('\0') {
+            s.replace('\0', "")
+        } else {
+            s.to_string()
+        }
+    };
     let r = Request {
-        machine_id: p.machine_id.clone(),
+        machine_id: strip_nul(&p.machine_id),
         launcher_ver: env!("CARGO_PKG_VERSION").to_string(),
         os: os_name().to_string(),
-        body: p.body.clone(),
+        body: strip_nul(&p.body),
         arch: std::env::consts::ARCH.to_string(),
-        hunter_ver: cfg.hunter.tag.clone(),
-        stage: p.stage.clone(),
-        error_code: p.error_code.clone(),
-        summary: p.summary.chars().take(200).collect(),
+        hunter_ver: strip_nul(&cfg.hunter.tag),
+        stage: strip_nul(&p.stage),
+        error_code: strip_nul(&p.error_code),
+        summary: strip_nul(&p.summary).chars().take(200).collect(),
         meta: meta(cfg),
     };
     serde_json::to_value(&r).unwrap_or(serde_json::Value::Null)
@@ -820,5 +830,36 @@ mod tests {
         // 扫出东西就直接 Err，连请求都不会发出去
         let e = upload(&c, &p).expect_err("必须拒绝");
         assert!(e.msg.contains("取消上传"), "{}", e.msg);
+    }
+
+    #[test]
+    fn 上传正文与请求体兜底剥除空字节_不触发_postgres_22021() {
+        let secs = vec![sec("launcher-log", "启动器日志", "wsl\0 --status\0: 默认版本 2\0")];
+        let body = build_body(&secs, &["launcher-log".to_string()]);
+        assert!(!body.contains('\0'), "build_body 不应残留 \\0：{body:?}");
+        assert!(body.contains("wsl --status: 默认版本 2"));
+
+        let c = cfg_with("11111111-2222-4333-8444-555555555555");
+        let p = Preview {
+            sections: secs,
+            body: "日志\0正文\0".into(),
+            body_bytes: 14,
+            truncated: false,
+            machine_id: c.support.machine_id.clone(),
+            endpoint: ENDPOINT.into(),
+            stage: "install\0".into(),
+            error_code: "E_DOCKER_MISSING\0".into(),
+            summary: "摘要\0含空字节".into(),
+            meta_lines: Vec::new(),
+            scan_hit: None,
+            auto_on_error: false,
+        };
+        let v = build_request(&c, &p);
+        let serialized = v.to_string();
+        assert!(!serialized.contains("\\u0000"), "JSON 请求体绝不能含 \\u0000：{serialized}");
+        assert_eq!(v["body"], "日志正文");
+        assert_eq!(v["stage"], "install");
+        assert_eq!(v["errorCode"], "E_DOCKER_MISSING");
+        assert_eq!(v["summary"], "摘要含空字节");
     }
 }

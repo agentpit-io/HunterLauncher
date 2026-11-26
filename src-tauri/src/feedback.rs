@@ -246,9 +246,9 @@ pub fn collect(cfg: &LauncherConfig, launcher_version: &str) -> Vec<Section> {
         },
     });
 
-    // ⑤ api、对话引擎（atomcode，底层服务名 daemon 或 opencode）与 llm-shim 的容器日志（各 100 行）
+    // ⑤ web、api、对话引擎（atomcode，底层服务名 daemon 或 opencode）与 llm-shim 的容器日志（各 100 行）
     let eng = crate::config::current_engine_service();
-    for svc in ["api", eng, "llm-shim"] {
+    for svc in ["web", "api", eng, "llm-shim"] {
         let shown_svc = if svc == eng { "atomcode" } else { svc };
         let (body, note) = match compose::logs(Some(svc), 100) {
             Ok(l) if !l.is_empty() => (l.join("\n"), None),
@@ -1025,6 +1025,15 @@ mod tests {
             !summary.body.contains("opencode"),
             "概要不应残留 opencode：{}",
             summary.body
+        );
+        let web_sec = sections
+            .iter()
+            .find(|s| s.id == "log-web")
+            .expect("必有 log-web 分节");
+        assert!(
+            web_sec.title.starts_with("web 容器日志"),
+            "容器日志标题应为 web：{}",
+            web_sec.title
         );
         let log_sec = sections
             .iter()

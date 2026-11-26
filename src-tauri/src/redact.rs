@@ -52,7 +52,17 @@ pub fn mask_key(key: &str) -> String {
 }
 
 /// 对一行文本做脱敏。日志、错误串、诊断包统统走这里。
+///
+/// 顺带兜底剥除 `\0`（空字节）：即使磁盘上已有的旧日志文件里留着
+/// Windows `wsl.exe` 以前写进去的 `\0`，经过 `redact` 之后也绝不会再带到上传正文里。
 pub fn redact(input: &str) -> String {
+    let cleaned;
+    let input = if input.contains('\0') {
+        cleaned = input.replace('\0', "");
+        cleaned.as_str()
+    } else {
+        input
+    };
     // 顺序：形状 → 登记 → 形状。
     //
     // 为什么形状要跑两遍：登记表里存的可能是某个更长串的**前缀**（比如自带 key 校验时
@@ -869,5 +879,13 @@ mod tests {
         register_secret("我的密钥是这个而且很长很长");
         let out = redact("配置里写的是 我的密钥是这个而且很长很长 这一串");
         assert!(!out.contains("而且很长"), "{out}");
+    }
+
+    #[test]
+    fn 脱敏出口兜底剥除空字节_避免上传触发_postgres_22021() {
+        let dirty = "wsl --status: \0默认版本: 2\0 · LLM_API_KEY=sk-0123456789abcdef\0";
+        let out = redact(dirty);
+        assert!(!out.contains('\0'), "脱敏后绝不能残留 \\0：{out:?}");
+        assert_eq!(out, "wsl --status: 默认版本: 2 · LLM_API_KEY=sk-****");
     }
 }
