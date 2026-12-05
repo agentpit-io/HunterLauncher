@@ -15,6 +15,7 @@
     "lint": "eslint .",
     "test": "vitest run",
     "check:wording": "python3 scripts/check-wording.py --self-test && python3 scripts/check-wording.py",
+    "check:presets": "python3 scripts/check-llm-presets.py",
     "test:watch": "vitest",
     "tauri": "tauri",
     "tauri:demo": "VITE_DEMO=1 tauri build --no-bundle",
