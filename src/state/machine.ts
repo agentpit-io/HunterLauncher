@@ -150,8 +150,16 @@ export const ERROR_CODES: ErrorCode[] = [
   'E_UNKNOWN',
 ]
 
+/**
+ * 「能力来源」（v0.1.26）：官方 key / 用我自己的大模型 / 先跳过。
+ *
+ * 它只影响两件事：授权之后直接去自动安装（gateway），还是先去选模型
+ * （own / none）。不写进错误页 —— 那一页关心的是怎么坏的，不是从哪里来的。
+ */
+export type ModelSource = 'gateway' | 'own' | 'none'
+
 export type State =
-  | { name: Exclude<StateName, 'Error'> }
+  | { name: Exclude<StateName, 'Error'>; source?: ModelSource }
   | { name: 'Error'; code: ErrorCode; from: Exclude<StateName, 'Error'>; detail?: string }
 
 export type Event =
@@ -189,6 +197,10 @@ export type Event =
   | { type: 'KEY_SUBMIT' }
   | { type: 'KEY_VALID' }
   | { type: 'KEY_INVALID' }
+  /** 不填官方 key，用我自己的大模型（v0.1.26） */
+  | { type: 'KEY_SKIP_OWN' }
+  /** 先跳过，装完在网页里配（v0.1.26） */
+  | { type: 'KEY_SKIP_LATER' }
   /** 用户在一次授权页上做完了选择（三档都算）。**直接进自动安装** ——
    *  「授权之后不需要任何点击」是这一轮的硬指标，中间不能再插一页让他点「下一步」 */
   | { type: 'CONSENT_GIVEN' }
@@ -284,6 +296,11 @@ function s(name: Exclude<StateName, 'Error'>): State {
   return { name }
 }
 
+/** 带上来源标记。只给向导里的那几页用；别的页面不背这个字段。 */
+function sFrom(name: Exclude<StateName, 'Error'>, source: ModelSource | undefined): State {
+  return source ? { name, source } : { name }
+}
+
 function fail(from: State, code: ErrorCode, detail?: string): State {
   const origin = from.name === 'Error' ? from.from : from.name
   return detail === undefined ? { name: 'Error', code, from: origin } : { name: 'Error', code, from: origin, detail }
@@ -324,7 +341,7 @@ export function transition(state: State, event: Event): State {
 
   if (event.type === 'BACK') {
     const target = BACK_TARGET[state.name]
-    return target ? s(target) : state
+    return target ? sFrom(target, state.source) : state
   }
 
   switch (state.name) {
@@ -380,19 +397,29 @@ export function transition(state: State, event: Event): State {
       return state
 
     case 'NeedKey':
-      return event.type === 'KEY_SUBMIT' ? s('ValidateKey') : state
+      if (event.type === 'KEY_SUBMIT') return s('ValidateKey')
+      // v0.1.26：两条跳过路径。都必须由界面上的一次二次确认触发。
+      if (event.type === 'KEY_SKIP_OWN') return sFrom('Consent', 'own')
+      if (event.type === 'KEY_SKIP_LATER') return sFrom('Consent', 'none')
+      return state
 
     case 'ValidateKey':
       // I5：key 验过之后先做一次授权，再谈别的
-      if (event.type === 'KEY_VALID') return s('Consent')
+      if (event.type === 'KEY_VALID') return sFrom('Consent', 'gateway')
       if (event.type === 'KEY_INVALID') return s('NeedKey')
       return state
 
     case 'Consent':
-      // 授权完就直接开装。选模型是支线：默认走 Hunter 网关，
-      // 想换成自带 key 的人在授权页上点那条链接（或者装好之后在设置里改）
-      if (event.type === 'CONSENT_GIVEN') return s('AutoInstalling')
-      if (event.type === 'CHOOSE_MODEL') return s('ChooseModel')
+      // 授权完：官方 key → 直接开装（I5 的零点击路径）。
+      // 自带模型 / 先跳过 → 必须先去选模型那一页（v0.1.26）。
+      if (event.type === 'CONSENT_GIVEN') {
+        return state.source === 'own' || state.source === 'none'
+          ? sFrom('ChooseModel', state.source)
+          : s('AutoInstalling')
+      }
+      if (event.type === 'CHOOSE_MODEL') {
+        return sFrom('ChooseModel', state.source === 'none' ? 'none' : 'own')
+      }
       return state
 
     case 'ChooseModel':

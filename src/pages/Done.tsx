@@ -10,7 +10,11 @@ import { useStore } from '../state/context'
 export function Done() {
   const { t, send } = useStore()
   const rt = useAsync(() => ipc.runtimeStatus(), [])
+  const settings = useAsync(() => ipc.readSettings(), [])
   const url = rt.data?.webUrl ?? null
+  // v0.1.26：模型交给网页管理时，完成页直接把首启向导地址给出来。
+  const setupPending = settings.data?.modelWebManage === true
+  const openUrl = url && setupPending ? `${url.replace(/\/$/, '')}/setup` : url
   // 最后一条提示讲的是「谁能打开这个地址」。I7 起新装的机器一律只有本机能打开，
   // 所以那一条就是默认文案；只有「升级前就对局域网开放、本轮有意没动」的老机器
   // 要换成另一句（照原样显示就成了假话 —— 红线 1）。
@@ -29,24 +33,30 @@ export function Done() {
           <Button
             variant="primary"
             trailing={<ChevronRight />}
-            disabled={!url}
+            disabled={!openUrl}
             onClick={() => {
-              if (url) void ipc.openExternal(url)
+              if (openUrl) void ipc.openExternal(openUrl)
               send({ type: 'ENTER_PANEL' })
             }}
           >
-            {t.done.openBrowser}
+            {setupPending ? t.done.openSetup : t.done.openBrowser}
           </Button>
         </>
       }
     >
       <div className="mt-[30px] flex items-center gap-3">
         <CheckCircle size={22} className="text-success" />
-        <span className="tnum text-2xl leading-none text-ink">{url ?? t.app.noData}</span>
+        <span className="tnum text-2xl leading-none text-ink">{openUrl ?? t.app.noData}</span>
       </div>
 
       <Card className="mt-[26px]">
         <ul className="flex flex-col gap-[11px]">
+          {setupPending && (
+            <li data-testid="done-setup-pending" className="flex gap-2.5 text-md leading-[1.5] text-amber-text">
+              <span className="mt-[9px] size-[5px] shrink-0 rounded-full bg-amber" />
+              {t.done.setupPending}
+            </li>
+          )}
           {/* I14 · F4：装完收尾时真发生过的事排在最前面（目前是「定时备份挂没挂上」）。
               它是**实测结论**，不是固定文案，所以和下面那几条静态提示分开写。 */}
           {(rt.data?.postInstallNotes ?? []).map((n) => (

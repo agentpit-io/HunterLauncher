@@ -73,7 +73,7 @@ export const DEMO_MARKER = 'HUNTER_DEMO_DATA_MARKER'
  * I8 之前它一直停在 `0.1.0`，于是每一轮的截图右上角都写着「启动器 v0.1.0」，
  * 看图的人分不清那是哪一版的界面（I8 截图时才发现）。
  */
-export const DEMO_LAUNCHER_VERSION = '0.1.25'
+export const DEMO_LAUNCHER_VERSION = '0.1.26'
 export const DEMO_HUNTER_TAG = '1.1.0'
 export const DEMO_LATEST_TAG = '1.2.0'
 export const DEMO_REGISTRY = 'ghcr.io/agentpit-io'
@@ -183,6 +183,9 @@ export function demoKeptKey(page: string | null): KeptKey {
       path: '<用户目录>/.hunter/app/.env',
       check: null,
       badShape: true,
+      ownBaseUrl: '',
+      ownModel: '',
+      ownKeyPresent: false,
     }
   }
   if (page !== 'key-kept') {
@@ -192,6 +195,9 @@ export function demoKeptKey(page: string | null): KeptKey {
       path: '<用户目录>/.hunter/app/.env',
       check: null,
       badShape: false,
+      ownBaseUrl: '',
+      ownModel: '',
+      ownKeyPresent: false,
     }
   }
   return {
@@ -200,6 +206,9 @@ export function demoKeptKey(page: string | null): KeptKey {
     path: '<用户目录>/.hunter/app/.env',
     check: demoKeyCheck,
     badShape: false,
+    ownBaseUrl: '',
+    ownModel: '',
+    ownKeyPresent: false,
   }
 }
 
@@ -223,10 +232,15 @@ export const demoBootState: BootState = {
 
 export const demoOwnKeyCheck: OwnKeyCheck = {
   ok: true,
-  via: 'gateway',
-  message: '用 Hunter 内置额度网关 · 模型 hunter-chat',
-  schemaSanitize: false,
-  models: ['hunter-chat', 'hunter-deep'],
+  via: 'chat',
+  message: '三项检测通过：连通、对话、工具调用。',
+  schemaSanitize: true,
+  models: ['deepseek-chat', 'deepseek-reasoner'],
+  connectivity: { ok: true, skipped: false, message: '演示服务商可达，读到 2 个模型。', elapsedMs: 180 },
+  chat: { ok: true, skipped: false, message: '收到回复：收到', elapsedMs: 620 },
+  tools: { ok: true, skipped: false, message: '模型正确调用了工具。', elapsedMs: 910 },
+  local: false,
+  keyRequired: true,
 }
 
 /** 镜像源测速的演示值。真实探测在 Rust 侧，这里只是让截图有内容。 */
@@ -500,6 +514,7 @@ export const demoRuntime: RuntimeStatus = {
     '00:00:00 quota reset 300,000 tokens',
   ],
   apiKeyConfigured: true,
+  hunterKeyPresent: true,
   installed: true,
 }
 
@@ -529,6 +544,11 @@ export const demoSettings: LauncherSettings = {
   modelMode: 'gateway',
   modelBaseUrl: 'https://hunter.agentpit.io/api/saas/llm/v1',
   modelName: 'hunter-chat',
+  hasHunterKey: true,
+  modelEnvLocked: false,
+  modelWebManage: true,
+  modelPresetId: 'hunter-builtin',
+  modelAgentModels: {},
   registryPrefix: DEMO_REGISTRY,
   // AI 诊断助手默认开（I4）
   assist: true,

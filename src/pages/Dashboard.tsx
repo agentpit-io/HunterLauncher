@@ -21,6 +21,8 @@ import { bytes, duration, percent, shanghaiStamp, thousands } from '../lib/forma
 import { backupOverdue } from '../lib/danger'
 import { useStore } from '../state/context'
 
+const APPLY_URL = 'https://hunter.agentpit.io/dev/api-keys'
+
 /**
  * 运行面板 —— 视觉稿第 3 张。
  *
@@ -412,6 +414,23 @@ export function Dashboard() {
         </div>
       )}
 
+      {/* v0.1.26：没有官方 key 时把「缺什么」提前说清，不等用户在工具 / 走势预测上撞 403。
+          额度卡同时显示「—」并说明「未使用官方额度」，绝不显示 0。 */}
+      {d?.hunterKeyPresent === false && (
+        <div
+          className="mt-[14px] shrink-0 rounded-md border border-amber/45 bg-amber-soft px-4 py-3"
+          data-testid="no-hunter-key-banner"
+        >
+          <div className="text-sm font-medium text-amber-text">{t.dashboard.noKeyTitle}</div>
+          <div className="mt-[4px] text-sm leading-[1.5] text-body">{t.dashboard.noKeyBody}</div>
+          <div className="mt-[8px]">
+            <Button size="sm" variant="secondary" onClick={() => void ipc.openExternal(APPLY_URL)}>
+              {t.dashboard.noKeyApply}
+            </Button>
+          </div>
+        </div>
+      )}
+
       {/* api 自报 key 有没有落进容器（M0 §3.1 的意外收获）。只有明确是 false 才提示，
           读不到就什么都不说 —— 没读到不等于没配上（红线 1）。 */}
       {d?.apiKeyConfigured === false && (
@@ -605,7 +624,7 @@ export function Dashboard() {
               <span className="text-danger">{t.dashboard.quotaExhaustedCard}</span>
             ) : undefined
           }
-          reason={t.app.noDataReason}
+          reason={d?.hunterKeyPresent === false ? t.dashboard.quotaNoOfficial : t.app.noDataReason}
         >
           {quota && (
             <ProgressBar

@@ -25,6 +25,10 @@ const DEMO_STATES: Record<string, State> = {
   // 同上那一档旁边：留着的那一项不是一把 key 的样子，沿用不了，但界面上要说明为什么
   'key-shape': { name: 'NeedKey' },
   model: { name: 'ChooseModel' },
+  // v0.1.26：三条来源在模型页的默认落点（截图脚本用）
+  'model-own': { name: 'ChooseModel', source: 'own' },
+  'model-later': { name: 'ChooseModel', source: 'none' },
+  'model-no-key': { name: 'ChooseModel', source: 'own' },
   consent: { name: 'Consent' },
   auto: { name: 'AutoInstalling' },
   'auto-need-user': { name: 'AutoInstalling' },

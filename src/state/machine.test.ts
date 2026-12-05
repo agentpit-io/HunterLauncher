@@ -88,6 +88,8 @@ const ALL_EVENTS: Event[] = [
   { type: 'KEY_SUBMIT' },
   { type: 'KEY_VALID' },
   { type: 'KEY_INVALID' },
+  { type: 'KEY_SKIP_OWN' },
+  { type: 'KEY_SKIP_LATER' },
   { type: 'CONSENT_GIVEN' },
   { type: 'CHOOSE_MODEL' },
   { type: 'MODEL_CHOSEN' },
@@ -288,6 +290,50 @@ describe('key 校验分支', () => {
     const validating = at(4)
     expect(validating.name).toBe('ValidateKey')
     expect(transition(validating, { type: 'KEY_INVALID' }).name).toBe('NeedKey')
+  })
+})
+
+/**
+ * v0.1.26：官方 key 不再是必填。两条跳过路径都要在状态机里留下来源标记，
+ * 授权之后先去选模型，而不是直接开装（否则自带模型根本没机会落配置）。
+ */
+describe('v0.1.26 · 能力来源与两条跳过路径', () => {
+  it('用我自己的大模型：NeedKey → Consent（own）→ ChooseModel（own）', () => {
+    const consent = transition({ name: 'NeedKey' }, { type: 'KEY_SKIP_OWN' })
+    expect(consent).toEqual({ name: 'Consent', source: 'own' })
+    const model = transition(consent, { type: 'CONSENT_GIVEN' })
+    expect(model).toEqual({ name: 'ChooseModel', source: 'own' })
+    expect(transition(model, { type: 'MODEL_CHOSEN' }).name).toBe('AutoInstalling')
+  })
+
+  it('先跳过：NeedKey → Consent（none）→ ChooseModel（none）', () => {
+    const consent = transition({ name: 'NeedKey' }, { type: 'KEY_SKIP_LATER' })
+    expect(consent).toEqual({ name: 'Consent', source: 'none' })
+    expect(transition(consent, { type: 'CONSENT_GIVEN' })).toEqual({
+      name: 'ChooseModel',
+      source: 'none',
+    })
+  })
+
+  it('官方 key 路径仍然直接开装（I5 的零点击行为不变）', () => {
+    const validating = transition({ name: 'NeedKey' }, { type: 'KEY_SUBMIT' })
+    const consent = transition(validating, { type: 'KEY_VALID' })
+    expect(consent).toEqual({ name: 'Consent', source: 'gateway' })
+    expect(transition(consent, { type: 'CONSENT_GIVEN' })).toEqual({ name: 'AutoInstalling' })
+  })
+
+  it('从 Consent 往回退时保留来源标记', () => {
+    expect(transition({ name: 'Consent', source: 'own' }, { type: 'BACK' })).toEqual({
+      name: 'NeedKey',
+      source: 'own',
+    })
+  })
+
+  it('授权页上的「用我自己的模型」入口把来源标成 own', () => {
+    expect(transition({ name: 'Consent' }, { type: 'CHOOSE_MODEL' })).toEqual({
+      name: 'ChooseModel',
+      source: 'own',
+    })
   })
 })
 

@@ -126,6 +126,23 @@ export function Settings() {
 
         <ModelCard settings={d} onDone={() => s.reload()} />
 
+        {d && !d.hasHunterKey && (
+          <Card>
+            <div className="text-md font-medium text-ink">{t.settings.unlockTitle}</div>
+            <div className="mt-[6px] text-sm leading-[1.6] text-muted">{t.settings.unlockBody}</div>
+            <div className="mt-[12px]">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => void ipc.openExternal('https://hunter.agentpit.io/dev/api-keys')}
+                data-testid="settings-unlock-data"
+              >
+                {t.settings.unlockApply}
+              </Button>
+            </div>
+          </Card>
+        )}
+
         {/* AI 助手（I4 §三 + I5 §3.2 的三档授权）。
             **档位是这一节的主开关**：I4 那个布尔开关现在由档位推出（off ⇔ 关），
             两个来源写同一件事只会互相打架，所以界面上只留档位这一处。 */}
@@ -633,11 +650,27 @@ function ModelCard({ settings, onDone }: { settings: LauncherSettings | null; on
     try {
       setMsg(
         await ipc.switchModel(
-          mode === 'own' ? { mode: 'own', baseUrl, model, apiKey } : { mode: 'gateway' },
+          mode === 'own'
+            ? { mode: 'own', baseUrl, model, apiKey, webManage: false }
+            : { mode: 'gateway', webManage: false },
         ),
       )
       // key 用完就从界面上抹掉，不在 React state 里长期留着（红线 2）
       setApiKey('')
+      onDone()
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  /** v0.1.26：清空 .env 里的 LLM_*，让网页向导重新可写。 */
+  async function doClearEnv() {
+    setBusy(true)
+    setMsg(null)
+    try {
+      setMsg(await ipc.clearModelEnv())
       onDone()
     } catch (e) {
       setMsg(e instanceof Error ? e.message : String(e))
@@ -651,8 +684,18 @@ function ModelCard({ settings, onDone }: { settings: LauncherSettings | null; on
       <div className="text-md font-medium text-ink">{t.settings.sectionModel}</div>
       <div className="mt-[6px] text-xs text-muted">
         {t.settings.modelCurrent(
-          current === 'own' ? t.settings.modelOwn : t.settings.modelGateway,
+          current === 'own' ? t.settings.modelOwn : current === 'later' ? t.settings.modelLater : t.settings.modelGateway,
           settings?.modelName || '—',
+        )}
+      </div>
+      {/* v0.1.26：上游的规则是「环境变量非空 → 网页配置被锁」。这里主动说出来，
+          并给一个「改为网页管理」的一键操作（清空三项 + 重建三个服务）。 */}
+      <div className="mt-[10px] flex flex-wrap items-center gap-3 text-xs leading-[1.6] text-muted" data-testid="model-env-lock">
+        <span>{settings?.modelEnvLocked ? t.settings.modelLocked : t.settings.modelUnlocked}</span>
+        {settings?.modelEnvLocked && (
+          <Button size="sm" variant="secondary" disabled={busy} onClick={() => void doClearEnv()} data-testid="model-clear-env">
+            {busy ? t.settings.modelClearing : t.settings.modelClearEnv}
+          </Button>
         )}
       </div>
       <div className="mt-[14px]">
@@ -689,7 +732,13 @@ function ModelCard({ settings, onDone }: { settings: LauncherSettings | null; on
           size="sm"
           variant="primary"
           data-testid="model-switch"
-          disabled={busy || (mode === 'own' && (!baseUrl || !model || !apiKey))}
+          disabled={
+            busy ||
+            (mode === 'own' &&
+              (!baseUrl ||
+                !model ||
+                (!apiKey && !isLocalUrl(baseUrl) && settings?.modelBaseUrl !== baseUrl)))
+          }
           onClick={() => void doSwitch()}
         >
           {busy ? t.settings.modelSwitching : t.settings.modelSwitch}
@@ -1215,4 +1264,15 @@ function MonitorCard({ t }: { t: ReturnType<typeof useStore>['t'] }) {
       )}
     </Card>
   )
+}
+
+/** 本机 / 私有网段：允许空 key（与 Rust 的 `gateway::is_local_base` 同一口径）。 */
+function isLocalUrl(url: string): boolean {
+  const host = url.split('://')[1]?.split('/')[0]?.split(':')[0]?.toLowerCase() ?? ''
+  if (!host) return false
+  if (host === 'localhost' || host === 'host.docker.internal' || host === '::1') return true
+  if (host.endsWith('.local') || host.endsWith('.internal')) return true
+  if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host)) return true
+  const m = /^172\.(\d+)\./.exec(host)
+  return !!m && Number(m[1]) >= 16 && Number(m[1]) <= 31
 }

@@ -253,17 +253,64 @@ export interface KeptKey {
   check: KeyCheckResult | null
   /** `.env` 里留着 `HUNTER_API_KEY=…`，但它不是一把 hunter key 的样子（沿用不了，但要说一句） */
   badShape: boolean
+  /** 上次用的是自己的模型时，`.env` 里留着的地址与模型名（v0.1.26） */
+  ownBaseUrl?: string
+  ownModel?: string
+  /** `.env` 里有一把自带模型 key（不返回明文，只说明在不在） */
+  ownKeyPresent?: boolean
 }
 
-/** 自带 key 模式的真实连通性检查结果。 */
+/** 三项检测里的一项。`skipped` 表示前一项失败、这一项根本没发请求。 */
+export interface ProbeItem {
+  ok: boolean
+  skipped: boolean
+  message: string
+  elapsedMs: number
+}
+
+/** 自带 key 模式的真实检测结果（v0.1.26 起是三项）。 */
 export interface OwnKeyCheck {
   ok: boolean
-  /** 真跑通的那条路径：models | chat | gateway */
+  /** 真跑通的那条路径：models | chat | gateway | none */
   via: string | null
   message: string
-  /** 是不是自动开了 LLM_SCHEMA_SANITIZE（DeepSeek） */
+  /** 建议打开的 LLM_SCHEMA_SANITIZE（DeepSeek / 深层模型） */
   schemaSanitize: boolean
   models: string[]
+  /** ① 连通：拿到任何 HTTP 应答即算通（401 也算地址可达） */
+  connectivity: ProbeItem
+  /** ② 对话：真的发一条最小请求并读到非空正文 */
+  chat: ProbeItem
+  /** ③ 工具调用：检查是否真的返回 tool_calls */
+  tools: ProbeItem
+  /** 本机 / 私有网段地址（允许空 key 与 http://） */
+  local: boolean
+  /** 这次检测用不用得上 key（本机模型为 false） */
+  keyRequired: boolean
+}
+
+export interface ModelListResult {
+  ok: boolean
+  message: string
+  models: string[]
+}
+
+/** 一张服务商 / 聚合网关预设卡（`src/assets/llm-providers.json`）。 */
+export interface ProviderPreset {
+  id: string
+  /** builtin | provider | local | aggregator | custom */
+  kind: string
+  title: string
+  vendor: string
+  baseUrl: string
+  modelHint: string
+  deepModel: string
+  sanitize: boolean
+  requiresHunterKey: boolean
+  requiresApiKey: boolean
+  applyUrl: string
+  probe: { at: string; path: string; status: number }
+  notes: { zh: string[]; en: string[] }
 }
 
 export interface RegistryProbe {
@@ -414,6 +461,8 @@ export interface RuntimeStatus {
   log: string[]
   /** api 的 /api/health 自报 key 有没有落进容器；读不到为 null（M0 §3.1） */
   apiKeyConfigured: boolean | null
+  /** 这台机器上有没有官方 key（v0.1.26）。没有时额度卡显示「—」并说明原因 */
+  hunterKeyPresent: boolean
   installed: boolean
   upstream: UpstreamFacts
   /** 「数据源」卡片的主值；null 时界面显示「—」 */
@@ -434,10 +483,20 @@ export interface LauncherSettings {
   telemetry: boolean
   /** 空 = 暂未开启上报。界面按这个如实写文案（红线 1） */
   telemetryEndpoint: string
-  /** gateway | own */
+  /** gateway | own | later */
   modelMode: string
   modelBaseUrl: string
   modelName: string
+  /** 现在有没有官方 key（决定模型页「官方内置额度」能不能点） */
+  hasHunterKey: boolean
+  /** 当前模型是不是由 `.env` 锁定（上游规则：三项任一非空即锁） */
+  modelEnvLocked: boolean
+  /** 装完后允许在网页里更换模型 */
+  modelWebManage: boolean
+  /** 选中的预设卡 id */
+  modelPresetId: string
+  /** P1 按用途模型（变量名 → 模型名） */
+  modelAgentModels: Record<string, string>
   registryPrefix: string
   /**
    * 网页端口现在是不是**不止本机**能打开。**只读**。

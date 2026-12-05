@@ -51,6 +51,7 @@ import type {
   LauncherSettings,
   LauncherUpdate,
   MissingEndpoint,
+  ModelListResult,
   OfflineImport,
   OneClickFeedback,
   SelfCheckReview,
@@ -185,13 +186,38 @@ export async function keptKey(): Promise<KeptKey> {
 }
 
 export interface ModelChoice {
-  mode: 'gateway' | 'own'
+  mode: 'gateway' | 'own' | 'later'
   baseUrl?: string
   model?: string
   apiKey?: string
+  presetId?: string
+  /** 不传 = 用检测建议值 */
+  sanitize?: boolean
+  /** 装完后允许在网页里更换模型（true = `.env` 留空） */
+  webManage?: boolean
+  /** P1 按用途模型（变量名 → 模型名） */
+  agentModels?: Record<string, string>
 }
 
-/** 选模型。自带 key 模式下 Rust 侧会真发一次请求做连通性检查。 */
+/** 只检测、不保存（模型页的「检测三项」）。 */
+export async function testModel(choice: ModelChoice): Promise<OwnKeyCheck> {
+  if (DEMO) return demo.demoOwnKeyCheck
+  return call<OwnKeyCheck>('test_model', { choice })
+}
+
+/** 读取 `GET {base}/models`（模型页的「读取模型列表」）。 */
+export async function listModels(baseUrl: string, apiKey: string): Promise<ModelListResult> {
+  if (DEMO) {
+    return {
+      ok: true,
+      message: '演示数据：从演示服务商读到 2 个模型',
+      models: ['hunter-chat', 'hunter-deep'],
+    }
+  }
+  return call<ModelListResult>('list_models', { baseUrl, apiKey })
+}
+
+/** 选模型。自带 key 模式下 Rust 侧会真发三项请求做检测，通过才落配置。 */
 export async function setModel(choice: ModelChoice): Promise<OwnKeyCheck> {
   if (DEMO) return demo.demoOwnKeyCheck
   return call<OwnKeyCheck>('set_model', { choice })
@@ -350,6 +376,20 @@ export async function readSettings(): Promise<LauncherSettings> {
   if (DEMO) {
     const p = demoPage()
     if (p === 'settings-lan') return { ...demo.demoSettings, webLanExposed: true }
+    // v0.1.26：模型页的三条来源。没官方 key 时「官方内置额度」那张卡要置灰。
+    if (p === 'model-own' || p === 'model-later' || p === 'model-no-key') {
+      return {
+        ...demo.demoSettings,
+        hasHunterKey: false,
+        modelMode: 'later',
+        modelBaseUrl: '',
+        modelName: '',
+        modelPresetId: '',
+        modelAgentModels: {},
+        modelWebManage: true,
+        modelEnvLocked: false,
+      }
+    }
     if (p === 'logs-uploaded') {
       return {
         ...demo.demoSettings,
@@ -386,6 +426,15 @@ export async function setAutostart(on: boolean): Promise<boolean> {
 export async function switchModel(choice: ModelChoice): Promise<string> {
   if (DEMO) return '演示模式不真的切换模型'
   return call<string>('switch_model', { choice })
+}
+
+/**
+ * **改为网页管理模型**（v0.1.26）：清空 `.env` 里的 `LLM_*` 与按用途模型，
+ * 解除上游「环境变量非空 → 网页配置被锁」，并重建 api / daemon / llm-shim。
+ */
+export async function clearModelEnv(): Promise<string> {
+  if (DEMO) return '演示模式不真的清空 .env'
+  return call<string>('clear_model_env')
 }
 
 // ── 遥测（本地队列，默认不上报） ─────────────────────────────────────────
