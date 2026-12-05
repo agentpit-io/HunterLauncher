@@ -1280,19 +1280,22 @@ pub fn runtime_status(state: &AppState) -> RuntimeStatus {
     let latest_tag = latest_hunter_tag();
 
     let docker = cfg_docker_label();
-    let model_label = match cfg.model.mode.as_str() {
-        "own" => format!(
-            "自带 · {}",
-            if cfg.model.model.is_empty() {
-                "—".into()
-            } else {
-                cfg.model.model.clone()
-            }
-        ),
-        "later" => "未配置（网页里设置）".to_string(),
-        // 「装完后允许在网页里更换模型」= 模型三项不在 .env 里，这里别假装是网关默认值
-        _ if cfg.model.web_manage => "由网页管理".to_string(),
-        _ => format!("网关 · {}", gateway::DEFAULT_MODEL),
+    // 「装完后允许在网页里更换模型」= 模型三项不在 .env 里，这里别假装是网关/自带的具体模型
+    let model_label = if cfg.model.web_manage {
+        "由网页管理".to_string()
+    } else {
+        match cfg.model.mode.as_str() {
+            "own" => format!(
+                "自带 · {}",
+                if cfg.model.model.is_empty() {
+                    "—".into()
+                } else {
+                    cfg.model.model.clone()
+                }
+            ),
+            "later" => "未配置（网页里设置）".to_string(),
+            _ => format!("网关 · {}", gateway::DEFAULT_MODEL),
+        }
     };
 
     let env = vec![
