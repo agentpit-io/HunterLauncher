@@ -12,7 +12,7 @@ import { useState } from 'react'
 
 export function Welcome() {
   const { t, locale, setLocale, send } = useStore()
-  const [agreed, setAgreed] = useState(false)
+  const [agreed, setAgreed] = useState(true)
   const hw = useAsync(() => ipc.hardwareCheck(), [])
 
   return (
@@ -32,6 +32,13 @@ export function Welcome() {
             onChange={setLocale}
             options={LOCALES.map((l) => ({ id: l.id, label: l.label }))}
           />
+        </Field>
+
+        <Field label={t.welcome.termsLabel}>
+          <Checkbox on={agreed} onChange={setAgreed}>
+            {t.welcome.termsText}
+            <span className="text-amber-text"> {t.welcome.termsLink}</span>
+          </Checkbox>
         </Field>
 
         <HardwareCheckCard
@@ -61,13 +68,6 @@ export function Welcome() {
             </ul>
           </div>
         </Card>
-
-        <Field label={t.welcome.termsLabel}>
-          <Checkbox on={agreed} onChange={setAgreed}>
-            {t.welcome.termsText}
-            <span className="text-amber-text"> {t.welcome.termsLink}</span>
-          </Checkbox>
-        </Field>
       </div>
     </WizardLayout>
   )
