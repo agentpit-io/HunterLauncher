@@ -267,12 +267,29 @@ pub struct SupportSection {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelSection {
-    /// `gateway` | `own`
+    /// `gateway`（官方内置额度）| `own`（自带模型）| `later`（装完在网页里配）
     pub mode: String,
     /// 自带 key 模式下的 BASE_URL 与模型名。**key 不在这里**（红线 2）
     pub base_url: String,
     pub model: String,
     pub schema_sanitize: bool,
+    /// 选中了哪张预设卡（服务商 id，见 `src/assets/llm-providers.json`）。
+    /// 只用于界面回显与「沿用上次」；空 = 没选过 / 自定义。
+    #[serde(default)]
+    pub preset_id: String,
+    /// **装完后允许在网页里更换模型**（v0.1.26）。
+    ///
+    /// 为真时 `.env` 里的 `LLM_*` 与按用途模型全部留空 —— 上游的规则是
+    /// 「环境变量非空 → 网页配置被锁」，留空网页向导才能保存。
+    ///
+    /// **老配置没有这一行，必须读成 `false`**：老用户升级后 `.env` 不动、
+    /// 模型仍然由 `.env` 管理，行为与 0.1.25 完全一致。
+    /// 全新安装（`ModelSection::default`）默认 `true`，见下面的 Default。
+    #[serde(default)]
+    pub web_manage: bool,
+    /// P1 · 按用途指定模型：变量名 → 模型名。空表 = 全部跟随主模型。
+    #[serde(default)]
+    pub agent_models: BTreeMap<String, String>,
 }
 
 impl Default for ModelSection {
@@ -282,8 +299,41 @@ impl Default for ModelSection {
             base_url: String::new(),
             model: String::new(),
             schema_sanitize: false,
+            preset_id: String::new(),
+            web_manage: true,
+            agent_models: BTreeMap::new(),
         }
     }
+}
+
+/// P1「按用途指定模型」的十个用途 → 环境变量名。
+///
+/// 与方案第五节、上游 `.env.example` 对齐。顺序就是界面上的顺序。
+/// **只在启动器与界面上各有一份**；两边不一致时以这一份为准，Rust 侧
+/// `render_env` 会把这十个键全部写出来。
+pub const AGENT_MODEL_KEYS: [&str; 10] = [
+    "ASSISTANT_MODEL_CHAT",
+    "ASSISTANT_MODEL_ROUTE",
+    "ASSISTANT_MODEL_COMPRESS",
+    "AGENT_MODEL_ROUTER",
+    "AGENT_MODEL_ROUTE_LITE",
+    "AGENT_SUB_WL_MODEL",
+    "AGENT_SUB_PORT_MODEL",
+    "AGENT_SUB_EVENT_MODEL",
+    "AGENT_SUB_RESEARCH_MODEL",
+    "SIGNAL_ANALYSIS_MODEL",
+];
+
+/// `.env` 里的大模型三项是不是非空 —— 也就是「网页里改不了」的现状。
+///
+/// 上游 `runtime_config.env_locked()` 只看 `LLM_BASE_URL / LLM_API_KEY /
+/// LLM_DEFAULT_MODEL` 这三项（任一非空即锁）。这里照同一个口径读，
+/// 不额外发明判据。
+pub fn env_llm_locked() -> bool {
+    let m = parse_env_file(&paths::env_file());
+    ["LLM_BASE_URL", "LLM_API_KEY", "LLM_DEFAULT_MODEL"]
+        .iter()
+        .any(|k| m.get(*k).map(|v| !v.trim().is_empty()).unwrap_or(false))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1254,14 +1304,26 @@ pub struct EnvInput<'a> {
     pub tag: &'a str,
     pub registry_prefix: &'a str,
     pub ports: &'a Ports,
-    /// hunter key。自带 key 模式下它仍然要写进 HUNTER_API_KEY（工具与数据网关要用）
+    /// hunter key。**允许为空**（v0.1.26）—— 没有官方 key 时工具 / 数据会 403，
+    /// 但六个容器照样起得来，模型走用户自己的。
     pub hunter_key: &'a str,
-    /// 模型模式：gateway | own
+    /// 模型模式：gateway | own | later
     pub model_mode: &'a str,
     pub llm_base_url: &'a str,
     pub llm_model: &'a str,
     pub llm_api_key: &'a str,
     pub schema_sanitize: bool,
+    /// `true` = 把 `LLM_*` 与按用途模型写进 `.env`（网页里会被锁）；
+    /// `false` = 全部留空，交给网页首启向导。**与 [`ModelSection::web_manage`] 相反。**
+    pub write_llm: bool,
+    /// P1：按用途模型（变量名 → 模型名）。写进来的值优先于模式默认值。
+    pub agent_models: BTreeMap<String, String>,
+    /// 覆盖 `DATA_SOURCE_PROVIDER`。`None` 时按「有没有官方 key」自动选：
+    /// 有 key = hunter，没有 = akshare（免 key 的 A 股行情）。
+    pub data_provider: Option<String>,
+    /// 覆盖 `FORECAST_PROVIDER`。`None` 时按「有没有官方 key」自动选：
+    /// 有 key = 留空（上游默认），没有 = noop。
+    pub forecast_provider: Option<String>,
 }
 
 /// 从已有的 `.env` 里读出的、**必须原样保留**的三个值。
@@ -1470,32 +1532,59 @@ pub fn render_env(input: &EnvInput, sticky: &StickySecrets) -> AppResult<String>
         // 自带 key 模式下要拆开，所以先都填 hunter key，再单独改 LLM 三项。
         .replace("{{HUNTER_KEY}}", input.hunter_key);
 
-    let out = set_kv(&out, "LLM_BASE_URL", input.llm_base_url);
-    let out = set_kv(&out, "LLM_DEFAULT_MODEL", input.llm_model);
-    let out = set_kv(&out, "LLM_API_KEY", input.llm_api_key);
-    let out = set_kv(&out, "LLM_SCHEMA_SANITIZE", sanitize);
+    // 三项模型配置：`write_llm` 为假时**全部留空**，否则写用户选的那一套。
+    //
+    // 上游的规则是「环境变量非空 → 网页配置被锁」（runtime_config.env_locked），
+    // 三项都留空网页向导才能保存。schema 清洗与按用途模型也一并清掉：
+    // 它们的优先级同样是环境变量 > 数据库，留着会让网页里改了不生效。
+    let (w_base, w_model, w_key, w_sanitize) = if input.write_llm {
+        (
+            input.llm_base_url,
+            input.llm_model,
+            input.llm_api_key,
+            sanitize,
+        )
+    } else {
+        ("", "", "", "")
+    };
+    let mut out = set_kv(&out, "LLM_BASE_URL", w_base);
+    out = set_kv(&out, "LLM_DEFAULT_MODEL", w_model);
+    out = set_kv(&out, "LLM_API_KEY", w_key);
+    out = set_kv(&out, "LLM_SCHEMA_SANITIZE", w_sanitize);
+
     // 深度分析与子智能体的模型名：自带 key 模式下没有 hunter-deep 这个别名，
     // 全部落到用户自己那个模型上，否则「对话能用、深度分析是坏的」（M0 §3.3）。
-    let out = if input.model_mode == "own" {
-        let mut s = out;
-        for k in [
-            "ASSISTANT_MODEL_ROUTE",
-            "ASSISTANT_MODEL_CHAT",
-            "ASSISTANT_MODEL_COMPRESS",
-            "AGENT_MODEL_ROUTER",
-            "AGENT_MODEL_ROUTE_LITE",
-            "AGENT_SUB_WL_MODEL",
-            "AGENT_SUB_PORT_MODEL",
-            "AGENT_SUB_EVENT_MODEL",
-            "SIGNAL_ANALYSIS_MODEL",
-            "AGENT_SUB_RESEARCH_MODEL",
-        ] {
-            s = set_kv(&s, k, input.llm_model);
-        }
-        s
-    } else {
-        out
-    };
+    // P1：用户按用途指定的值优先；没指定的仍跟随主模型。
+    // 网页管理模式（write_llm=false）全部清空，交给网页向导 / 数据库。
+    for k in AGENT_MODEL_KEYS {
+        let v = if !input.write_llm {
+            ""
+        } else if let Some(x) = input.agent_models.get(k).filter(|s| !s.trim().is_empty()) {
+            x.as_str()
+        } else if input.model_mode == "own" {
+            input.llm_model
+        } else {
+            // 官方额度：模板里本来就是 hunter-chat / hunter-deep，不动它
+            continue;
+        };
+        out = set_kv(&out, k, v);
+    }
+
+    // 数据源与走势预测：没有官方 key 时用免 key 的降级方案。
+    // A 股走 akshare；走势预测关掉（noop），避免用户点进去只看到 403。
+    let has_hunter_key = !input.hunter_key.trim().is_empty();
+    let data_provider =
+        input
+            .data_provider
+            .as_deref()
+            .unwrap_or(if has_hunter_key { "hunter" } else { "akshare" });
+    out = set_kv(&out, "DATA_SOURCE_PROVIDER", data_provider);
+    match input.forecast_provider.as_deref() {
+        Some(v) => out = set_kv(&out, "FORECAST_PROVIDER", v),
+        None if !has_hunter_key => out = set_kv(&out, "FORECAST_PROVIDER", "noop"),
+        // 有官方 key 时不写这一项：上游默认 kronos_saas，写了空字符串反而多一层歧义
+        None => {}
+    }
 
     if out.contains("{{") {
         let leftover: Vec<&str> = out.lines().filter(|l| l.contains("{{")).collect();
@@ -1571,7 +1660,19 @@ fn verify_env_written(text: &str, input: &EnvInput) -> AppResult<()> {
     let postgres = input.ports.postgres.to_string();
     let redis = input.ports.redis.to_string();
     let compose_file = compose_file_value();
-    let expect: [(&str, &str); 14] = [
+    // 写进文件里的最终模型三项（网页管理模式是空串，不是 input 里的值）
+    let (w_base, w_model, w_key) = if input.write_llm {
+        (input.llm_base_url, input.llm_model, input.llm_api_key)
+    } else {
+        ("", "", "")
+    };
+    let has_hunter_key = !input.hunter_key.trim().is_empty();
+    let data_provider =
+        input
+            .data_provider
+            .as_deref()
+            .unwrap_or(if has_hunter_key { "hunter" } else { "akshare" });
+    let expect: [(&str, &str); 15] = [
         // I11 · U5：这三项写漏了，手工跑 compose 就会把端口重建成 0.0.0.0，
         // 所以它们和 key、端口一样要读回来对账
         ("COMPOSE_PROJECT_NAME", PROJECT),
@@ -1580,9 +1681,10 @@ fn verify_env_written(text: &str, input: &EnvInput) -> AppResult<()> {
         ("HUNTER_VERSION", input.tag),
         ("HUNTER_REGISTRY", input.registry_prefix),
         ("HUNTER_API_KEY", input.hunter_key),
-        ("LLM_BASE_URL", input.llm_base_url),
-        ("LLM_DEFAULT_MODEL", input.llm_model),
-        ("LLM_API_KEY", input.llm_api_key),
+        ("LLM_BASE_URL", w_base),
+        ("LLM_DEFAULT_MODEL", w_model),
+        ("LLM_API_KEY", w_key),
+        ("DATA_SOURCE_PROVIDER", data_provider),
         ("WEB_HOST_PORT", &web),
         ("API_HOST_PORT", &api),
         ("OPENCODE_HOST_PORT", &opencode),
@@ -2128,6 +2230,10 @@ mod tests {
             llm_model: "hunter-chat",
             llm_api_key: FAKE_KEY,
             schema_sanitize: false,
+            write_llm: true,
+            agent_models: BTreeMap::new(),
+            data_provider: None,
+            forecast_provider: None,
         }
     }
 
@@ -2357,6 +2463,80 @@ mod tests {
         // 深度分析的模型不能还留着 hunter-deep，那个别名在别人家网关上不存在
         assert_eq!(m.get("AGENT_SUB_RESEARCH_MODEL").unwrap(), "deepseek-chat");
         assert_eq!(m.get("ASSISTANT_MODEL_CHAT").unwrap(), "deepseek-chat");
+    }
+
+    /// v0.1.26：没有官方 key 也能渲染出完整 `.env`，数据源自动降级为免 key 的 akshare，
+    /// 走势预测关掉。**不因为缺 key 报错**。
+    #[test]
+    fn 没有官方_key_时也渲染并降级数据源() {
+        let ports = Ports::default();
+        let mut i = input(&ports, "later");
+        i.hunter_key = "";
+        i.write_llm = false;
+        i.llm_base_url = "";
+        i.llm_model = "";
+        i.llm_api_key = "";
+        let m = parse_env(&render_env(&i, &StickySecrets::default()).unwrap());
+        assert_eq!(m.get("HUNTER_API_KEY").unwrap(), "");
+        assert_eq!(m.get("DATA_SOURCE_PROVIDER").unwrap(), "akshare");
+        assert_eq!(m.get("FORECAST_PROVIDER").unwrap(), "noop");
+        assert_eq!(m.get("LLM_BASE_URL").unwrap(), "");
+        assert_eq!(m.get("LLM_API_KEY").unwrap(), "");
+        assert_eq!(m.get("LLM_DEFAULT_MODEL").unwrap(), "");
+        for k in AGENT_MODEL_KEYS {
+            assert_eq!(m.get(k).map(String::as_str), Some(""), "{k} 应该留空");
+        }
+    }
+
+    /// 勾选「装完后允许在网页里更换模型」= `.env` 三项留空（上游据此判断网页可写）。
+    #[test]
+    fn 网页管理模式下_llm_三项与按用途模型全部留空() {
+        let ports = Ports::default();
+        let mut i = input(&ports, "own");
+        i.llm_base_url = "https://api.deepseek.com/v1";
+        i.llm_model = "deepseek-chat";
+        i.llm_api_key = "sk-0123456789abcdef";
+        i.write_llm = false;
+        let m = parse_env(&render_env(&i, &StickySecrets::default()).unwrap());
+        assert_eq!(m.get("LLM_BASE_URL").unwrap(), "");
+        assert_eq!(m.get("LLM_API_KEY").unwrap(), "");
+        assert_eq!(m.get("LLM_DEFAULT_MODEL").unwrap(), "");
+        assert_eq!(m.get("LLM_SCHEMA_SANITIZE").unwrap(), "");
+        for k in AGENT_MODEL_KEYS {
+            assert_eq!(m.get(k).map(String::as_str), Some(""), "{k} 应该留空");
+        }
+        // 官方 key 仍然在（网页管理只针对模型三项）
+        assert_eq!(m.get("HUNTER_API_KEY").unwrap(), FAKE_KEY);
+    }
+
+    /// P1：用户按用途指定的模型优先；没指定的跟随主模型。
+    #[test]
+    fn 按用途指定的模型优先于主模型() {
+        let ports = Ports::default();
+        let mut i = input(&ports, "own");
+        i.llm_model = "cheap-chat";
+        i.agent_models
+            .insert("AGENT_SUB_RESEARCH_MODEL".into(), "strong-deep".into());
+        i.agent_models
+            .insert("ASSISTANT_MODEL_COMPRESS".into(), "tiny-summary".into());
+        let m = parse_env(&render_env(&i, &StickySecrets::default()).unwrap());
+        assert_eq!(m.get("AGENT_SUB_RESEARCH_MODEL").unwrap(), "strong-deep");
+        assert_eq!(m.get("ASSISTANT_MODEL_COMPRESS").unwrap(), "tiny-summary");
+        assert_eq!(m.get("ASSISTANT_MODEL_CHAT").unwrap(), "cheap-chat");
+        assert_eq!(m.get("SIGNAL_ANALYSIS_MODEL").unwrap(), "cheap-chat");
+    }
+
+    /// 老配置里没有 `web_manage`：必须读成 `false`（照旧写 `.env`），
+    /// 否则老用户升级一次就会被清空模型配置。
+    #[test]
+    fn 老配置缺少_web_manage_时保持旧行为() {
+        let old =
+            "[model]\nmode = \"gateway\"\nbase_url = \"\"\nmodel = \"\"\nschema_sanitize = false\n";
+        let c: LauncherConfig = toml::from_str(old).expect("老配置要能读回来");
+        assert!(!c.model.web_manage, "老配置 = 继续写 .env");
+        assert!(c.model.agent_models.is_empty());
+        // 全新安装默认允许网页管理
+        assert!(LauncherConfig::default().model.web_manage);
     }
 
     #[test]
@@ -2681,6 +2861,10 @@ mod tests {
             llm_model: "deepseek-chat\nHUNTER_API_KEY=injected",
             llm_api_key: "sk-abc",
             schema_sanitize: false,
+            write_llm: true,
+            agent_models: BTreeMap::new(),
+            data_provider: None,
+            forecast_provider: None,
         };
         let e = render_env(&bad, &StickySecrets::default()).expect_err("带换行的模型名必须被拒");
         assert!(e.msg.contains("换行"), "{}", e.msg);

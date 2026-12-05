@@ -33,6 +33,20 @@ pub struct Args {
     pub tag: Option<String>,
     pub action: Option<String>,
     pub yes: bool,
+    /// v0.1.26：不要求官方 key（数据 / 工具会 403，聊天走自带模型或网页里再配）
+    pub no_hunter_key: bool,
+    /// `--llm-preset <id>`：用 `src/assets/llm-providers.json` 里的预设
+    pub llm_preset: Option<String>,
+    /// `--llm-base-url <地址>`
+    pub llm_base_url: Option<String>,
+    /// `--llm-model <模型名>`
+    pub llm_model: Option<String>,
+    /// `--llm-key-file <路径>`：模型 key 从文件读
+    pub llm_key_file: Option<String>,
+    /// `--llm-agent-model ROLE=模型名`，可重复（P1）
+    pub llm_agent_model: Vec<String>,
+    /// `--data-provider akshare|hunter|none`
+    pub data_provider: Option<String>,
     /// 只把镜像拉下来，不起容器。
     /// 用处：网速慢的机器可以先在空闲时间预下载，装的时候就快了；
     /// 也方便在不动现有容器的前提下换源重拉一遍。
@@ -139,6 +153,13 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Args {
         tag: None,
         action: None,
         yes: false,
+        no_hunter_key: false,
+        llm_preset: None,
+        llm_base_url: None,
+        llm_model: None,
+        llm_key_file: None,
+        llm_agent_model: Vec::new(),
+        data_provider: None,
         pull_only: false,
         upgrade_to: None,
         import_images: None,
@@ -175,6 +196,33 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Args {
             "--headless" => a.headless = true,
             "--key-file" => {
                 a.key_file = v.get(i + 1).cloned();
+                i += 1;
+            }
+            "--no-hunter-key" => a.no_hunter_key = true,
+            "--llm-preset" => {
+                a.llm_preset = v.get(i + 1).cloned();
+                i += 1;
+            }
+            "--llm-base-url" => {
+                a.llm_base_url = v.get(i + 1).cloned();
+                i += 1;
+            }
+            "--llm-model" => {
+                a.llm_model = v.get(i + 1).cloned();
+                i += 1;
+            }
+            "--llm-key-file" => {
+                a.llm_key_file = v.get(i + 1).cloned();
+                i += 1;
+            }
+            "--llm-agent-model" => {
+                if let Some(x) = v.get(i + 1) {
+                    a.llm_agent_model.push(x.clone());
+                    i += 1;
+                }
+            }
+            "--data-provider" => {
+                a.data_provider = v.get(i + 1).cloned();
                 i += 1;
             }
             "--registry" => {
@@ -426,6 +474,15 @@ Hunter 启动器 · 命令行模式
 
 选项
   --key-file <路径>   从文件读 hunter key（文件建议权限 600）。不给就交互式输入
+  --no-hunter-key     不要求官方 key：数据 / 工具 / 走势预测会 403，聊天用下面的自带模型
+  --llm-preset <id>   自带模型预设：deepseek / zhipu / kimi / bailian / volcano /
+                      siliconflow / openrouter / aihubmix / ollama / vllm /
+                      aggregator / custom / hunter-builtin
+  --llm-base-url <地址>  自带模型的 OpenAI 兼容地址（覆盖预设里的地址）
+  --llm-model <模型名>   自带模型的模型名（不给时先从 /models 读，读不到才报错）
+  --llm-key-file <路径>  模型 key 从文件读（本机模型可以不给）
+  --llm-agent-model ROLE=模型名  按用途指定模型，可重复（P1；ROLE 见帮助末尾）
+  --data-provider <源>   akshare | hunter | none（不给时：有官方 key 用 hunter，否则 akshare）
   --scheduled         跟着 --backup 用：这一次是定时任务跑的
   --missed            跟着 --backup 用：这一次是启动器补跑的（R2）
   --confirm <文字>    跟着 --uninstall / --restore 用：逐字确认那句话
@@ -444,6 +501,12 @@ Hunter 启动器 · 命令行模式
 
 工作目录 ~/.hunter（可用环境变量 HUNTER_HOME 改）。
 key 只会写进 ~/.hunter/app/.env（权限 600），不进日志、不进诊断输出。
+
+--llm-agent-model 认得的 ROLE（不写 = 跟随主模型）：
+  ASSISTANT_MODEL_CHAT / ASSISTANT_MODEL_ROUTE / ASSISTANT_MODEL_COMPRESS
+  AGENT_MODEL_ROUTER / AGENT_MODEL_ROUTE_LITE
+  AGENT_SUB_WL_MODEL / AGENT_SUB_PORT_MODEL / AGENT_SUB_EVENT_MODEL /
+  AGENT_SUB_RESEARCH_MODEL / SIGNAL_ANALYSIS_MODEL
 ";
 
 pub fn run(args: &Args) -> i32 {
@@ -565,25 +628,35 @@ fn cmd_auto(st: &AppState, args: &Args) -> AppResult<()> {
     title("Hunter 启动器 · AI 自动驾驶安装");
     println!("工作目录 {}", paths::root().display());
 
-    // 1) key：模型那一层要用它；没有 key 也能装，只是退回确定性规则
-    let (key, pre) = read_key(args)?;
-    // 沿用那条路已经验过一次了，别再问网关一遍
-    let check = pre.unwrap_or_else(|| gateway::check_key(&key, Duration::from_secs(25)));
-    if !check.valid {
-        println!("  ✗ {}", check.message.clone().unwrap_or_default());
-        let code = match check.reason {
-            gateway::KeyReason::Exhausted => Code::QuotaExhausted,
-            gateway::KeyReason::RateLimited => Code::RateLimited,
-            gateway::KeyReason::Network => Code::ProxyBlock,
-            _ => Code::KeyInvalid,
-        };
-        return Err(AppError::new(code, "key 没通过校验。".to_string()));
-    }
-    st.set_hunter_key(&key);
-    println!("  ✓ key 有效");
+    // 1) key：可选（v0.1.26）。没有官方 key 也能装，模型走 --llm-* 或网页里再配。
+    let (key, _pre) = match read_key_opt(args)? {
+        Some((k, pre)) => {
+            let check = pre.unwrap_or_else(|| gateway::check_key(&k, Duration::from_secs(25)));
+            if !check.valid {
+                println!("  ✗ {}", check.message.clone().unwrap_or_default());
+                let code = match check.reason {
+                    gateway::KeyReason::Exhausted => Code::QuotaExhausted,
+                    gateway::KeyReason::RateLimited => Code::RateLimited,
+                    gateway::KeyReason::Network => Code::ProxyBlock,
+                    _ => Code::KeyInvalid,
+                };
+                return Err(AppError::new(code, "key 没通过校验。".to_string()));
+            }
+            st.set_hunter_key(&k);
+            println!("  ✓ key 有效");
+            (Some(k), Some(check))
+        }
+        None => {
+            println!("  · 不使用官方 key（数据 / 工具 / 走势预测会 403）");
+            (None, None)
+        }
+    };
 
     // 2) 授权档位。命令行给了就用命令行的，并**像界面一样把授权记下来**
     let mut cfg = st.config();
+    apply_headless_model(args, &mut cfg, key.is_some())?;
+    cfg.save()?;
+    st.set_config(cfg.clone());
     let asked = asked_mode(args.assist_mode.as_deref(), args.auto);
     let mode = match asked.as_deref() {
         Some(m) => {
@@ -632,9 +705,10 @@ fn cmd_auto(st: &AppState, args: &Args) -> AppResult<()> {
             .tag
             .clone()
             .unwrap_or_else(|| flow::install_tag(&cfg.hunter.tag, |l| println!("  {l}"))),
+        data_provider: args.data_provider.clone(),
     };
     let bus = std::sync::Arc::new(Bus::new(Box::new(Stdout::new()), true));
-    let mut orch = Orchestrator::new(bus, mode, Some(key), st.cancel.clone());
+    let mut orch = Orchestrator::new(bus, mode, key.clone(), st.cancel.clone());
     if stdin_is_tty {
         // 人就在终端前面 —— 把问题打出来、读一行回答（I7 · P1-25）
         orch.set_answer_reader(Box::new(|question, choices| {
@@ -703,10 +777,17 @@ fn cmd_auto(st: &AppState, args: &Args) -> AppResult<()> {
         if out.reused {
             println!(
                 "\n✓ 没有重新安装：这一次没有重新下载任何镜像，健康的容器也一个都没重建。打开 {}",
-                out.url.unwrap_or_default()
+                out.url.clone().unwrap_or_default()
             );
         } else {
-            println!("\n✓ 装好了。打开 {}", out.url.unwrap_or_default());
+            println!("\n✓ 装好了。打开 {}", out.url.clone().unwrap_or_default());
+        }
+        if st.config().model.web_manage {
+            let base = out.url.clone().unwrap_or_default();
+            println!(
+                "  模型还没配置：打开 {}/setup 完成首启向导。",
+                base.trim_end_matches('/')
+            );
         }
         Ok(())
     } else {
@@ -741,49 +822,57 @@ fn cmd_install(st: &AppState, args: &Args) -> AppResult<()> {
 
     // 1) key（I4 把它挪到了最前面：界面版的 AI 诊断助手要用这把 key 调网关，
     //    两条路径的顺序必须一致，否则 --headless 与界面版走出来的步骤号对不上）
-    step(1, steps, "hunter key");
-    let (key, pre) = read_key(args)?;
-    // 沿用那条路已经验过一次了，别再问网关一遍
-    let check = pre.unwrap_or_else(|| gateway::check_key(&key, Duration::from_secs(25)));
-    if !check.valid {
-        println!("  ✗ {}", check.message.clone().unwrap_or_default());
-        let code = match check.reason {
-            gateway::KeyReason::Exhausted => Code::QuotaExhausted,
-            gateway::KeyReason::RateLimited => Code::RateLimited,
-            gateway::KeyReason::Network => Code::ProxyBlock,
-            _ => Code::KeyInvalid,
-        };
-        return Err(AppError::new(code, "key 没通过校验。".to_string()));
-    }
-    st.set_hunter_key(&key);
-    // key 是好的但额度用完了：照装，但把话说在前面（I1 实测，见迭代报告用例 6）
-    if check.reason == gateway::KeyReason::Exhausted {
-        println!("  ⚠ {}", check.message.clone().unwrap_or_default());
-    }
-    match &check.quota {
-        Some(q) => println!(
-            "  ✓ key 有效 · 今日已用 {} / {} · 剩 {} · 每分钟 {} 次 · 并发 {}",
-            gateway::thousands(q.used_today),
-            gateway::thousands(q.limit_daily),
-            gateway::thousands(q.remaining),
-            q.rpm.map(|x| x.to_string()).unwrap_or_else(|| "—".into()),
-            q.concurrency
-                .map(|x| x.to_string())
-                .unwrap_or_else(|| "—".into())
-        ),
-        None => println!("  ✓ key 有效（额度信息没读到）"),
-    }
-    if !check.models.is_empty() {
-        println!(
-            "  可用模型：{}",
-            check
-                .models
-                .iter()
-                .map(|m| m.id.as_str())
-                .collect::<Vec<_>>()
-                .join(" · ")
-        );
-    }
+    step(1, steps, "hunter key（可跳过）");
+    let key = match read_key_opt(args)? {
+        Some((k, pre)) => {
+            // 沿用那条路已经验过一次了，别再问网关一遍
+            let check = pre.unwrap_or_else(|| gateway::check_key(&k, Duration::from_secs(25)));
+            if !check.valid {
+                println!("  ✗ {}", check.message.clone().unwrap_or_default());
+                let code = match check.reason {
+                    gateway::KeyReason::Exhausted => Code::QuotaExhausted,
+                    gateway::KeyReason::RateLimited => Code::RateLimited,
+                    gateway::KeyReason::Network => Code::ProxyBlock,
+                    _ => Code::KeyInvalid,
+                };
+                return Err(AppError::new(code, "key 没通过校验。".to_string()));
+            }
+            st.set_hunter_key(&k);
+            // key 是好的但额度用完了：照装，但把话说在前面（I1 实测，见迭代报告用例 6）
+            if check.reason == gateway::KeyReason::Exhausted {
+                println!("  ⚠ {}", check.message.clone().unwrap_or_default());
+            }
+            match &check.quota {
+                Some(q) => println!(
+                    "  ✓ key 有效 · 今日已用 {} / {} · 剩 {} · 每分钟 {} 次 · 并发 {}",
+                    gateway::thousands(q.used_today),
+                    gateway::thousands(q.limit_daily),
+                    gateway::thousands(q.remaining),
+                    q.rpm.map(|x| x.to_string()).unwrap_or_else(|| "—".into()),
+                    q.concurrency
+                        .map(|x| x.to_string())
+                        .unwrap_or_else(|| "—".into())
+                ),
+                None => println!("  ✓ key 有效（额度信息没读到）"),
+            }
+            if !check.models.is_empty() {
+                println!(
+                    "  可用模型：{}",
+                    check
+                        .models
+                        .iter()
+                        .map(|m| m.id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                );
+            }
+            Some(k)
+        }
+        None => {
+            println!("  · 不使用官方 key：数据 / 工具 / SKILL / 走势预测不会启用");
+            None
+        }
+    };
 
     // 2) Docker（I4 起排在 key 后面，与界面版的向导顺序一致）
     step(2, steps, "检查 Docker");
@@ -823,10 +912,12 @@ fn cmd_install(st: &AppState, args: &Args) -> AppResult<()> {
         Some(t) => t.clone(),
         None => flow::install_tag(&cfg.hunter.tag, |l| println!("  {l}")),
     };
+    apply_headless_model(args, &mut cfg, key.is_some())?;
     st.set_config(cfg.clone());
     let opts = InstallOptions {
         registry: args.registry.clone(),
         tag: cfg.hunter.tag.clone(),
+        data_provider: args.data_provider.clone(),
     };
     let prep = flow::prepare(st, &opts, |line| println!("  {line}"))?;
 
@@ -945,6 +1036,12 @@ fn cmd_install(st: &AppState, args: &Args) -> AppResult<()> {
         .clone()
         .unwrap_or_else(|| format!("http://localhost:{}", prep.ports.web));
     println!("\n  Hunter 已经跑起来了：{url}");
+    // v0.1.26：模型交给网页管理时，把首启向导地址直接打出来。
+    // 这不是错误，装是装好了 —— 只是还没选模型。
+    if st.config().model.web_manage {
+        let base = url.trim_end_matches('/');
+        println!("  模型还没配置：打开 {base}/setup 完成首启向导（也可在网页设置里随时更换）。");
+    }
     if !prep.changes.is_empty() {
         println!("  注意：这些端口被占用，已自动改过 —");
         for c in &prep.changes {
@@ -999,31 +1096,57 @@ fn file_mode(path: &str) -> Option<u32> {
 /// 返回值第二项是「**这把 key 已经问过网关了**」的校验结果：
 /// 沿用那条路本来就得先验一次才敢用，验过的结果直接交给调用方，
 /// 免得同一把 key 连问网关两次。
-fn read_key(args: &Args) -> AppResult<(String, Option<gateway::KeyCheckResult>)> {
+/// 读 key 文件（hunter key 与模型 key 共用）。空文件报错，权限只提醒不中断。
+fn read_key_file(path: &str, what: &str) -> AppResult<String> {
+    let s = std::fs::read_to_string(path)
+        .map_err(|e| AppError::new(Code::KeyInvalid, format!("读不到{what}文件 {path}：{e}")))?;
+    let k = s.trim().to_string();
+    if k.is_empty() {
+        return Err(AppError::new(
+            Code::KeyInvalid,
+            format!("{what}文件 {path} 是空的"),
+        ));
+    }
+    crate::redact::register_secret(&k);
+    println!(
+        "  从 {path} 读到一把{what}（{}）",
+        crate::redact::mask_key(&k)
+    );
+    // 帮助里写着「文件建议权限 600」，但只写不查等于没写（I3 自审）。
+    if let Some(mode) = file_mode(path) {
+        if mode & 0o077 != 0 {
+            println!(
+                "  ⚠ {path} 的权限是 {:o}，同机的其他用户也读得到这把 key。建议 chmod 600 {path}",
+                mode
+            );
+        }
+    }
+    Ok(k)
+}
+
+/// 这次命令行有没有自己给模型（`--llm-*`）。给了就不要求官方 key。
+fn model_args_given(args: &Args) -> bool {
+    args.llm_preset.is_some()
+        || args.llm_base_url.is_some()
+        || args.llm_model.is_some()
+        || args.llm_key_file.is_some()
+}
+
+/// 官方 key 的**可选**读取：`--key-file` → 上次保留的 `.env` → 交互式输入。
+///
+/// 返回 `None` 表示「这次不用官方 key」：`--no-hunter-key`、或者命令行已经用
+/// `--llm-*` 指定了自带模型。**不再因为读不到 key 直接失败**（v0.1.26）。
+fn read_key_opt(args: &Args) -> AppResult<Option<(String, Option<gateway::KeyCheckResult>)>> {
     if let Some(p) = &args.key_file {
-        let s = std::fs::read_to_string(p)
-            .map_err(|e| AppError::new(Code::KeyInvalid, format!("读不到 key 文件 {p}：{e}")))?;
-        let k = s.trim().to_string();
-        if k.is_empty() {
-            return Err(AppError::new(
-                Code::KeyInvalid,
-                format!("key 文件 {p} 是空的"),
-            ));
-        }
-        crate::redact::register_secret(&k);
-        println!("  从 {p} 读到一把 key（{}）", crate::redact::mask_key(&k));
-        // 帮助里写着「文件建议权限 600」，但只写不查等于没写（I3 自审）。
-        // 同机的其他用户读得到这个文件，这把 key 就等于是公开的。
-        // 只提醒不中断：脚本化场景里用户可能有自己的理由（例如挂在只读的 secret 卷上）。
-        if let Some(mode) = file_mode(p) {
-            if mode & 0o077 != 0 {
-                println!(
-                    "  ⚠ {p} 的权限是 {:o}，同机的其他用户也读得到这把 key。建议 chmod 600 {p}",
-                    mode
-                );
-            }
-        }
-        return Ok((k, None));
+        let k = read_key_file(p, " hunter key")?;
+        return Ok(Some((k, None)));
+    }
+    // 用户**明确说了**不要官方 key：连 `.env` 里留着的那把也不用。
+    // 否则一台跑过旧版本的 CI 机器会因为残留的 `.env` 又走回官方网关，
+    // 与 --no-hunter-key 的字面意思相反。
+    if args.no_hunter_key {
+        println!("  这次不使用官方 key（--no-hunter-key；数据 / 工具 / 走势预测会 403）。");
+        return Ok(None);
     }
     // 上次「只删应用」留下来的那一把（I14 · F3）。先当场验一次：
     // 验得过就用它，验不过就如实说为什么，再往下走该问还是问
@@ -1034,7 +1157,7 @@ fn read_key(args: &Args) -> AppResult<(String, Option<gateway::KeyCheckResult>)>
             let c = gateway::check_key(&k, Duration::from_secs(25));
             if c.valid {
                 println!("  沿用上次保留的 key（{masked}，来自 {where_}）");
-                return Ok((k, Some(c)));
+                return Ok(Some((k, Some(c))));
             }
             println!(
                 "  ⚠ {where_} 里留着的 key（{masked}）没通过校验：{}",
@@ -1051,10 +1174,16 @@ fn read_key(args: &Args) -> AppResult<(String, Option<gateway::KeyCheckResult>)>
         }
         crate::config::KeptKeyState::Absent => {}
     }
+    if args.no_hunter_key || model_args_given(args) {
+        println!("  这次不使用官方 key（数据 / 工具 / 走势预测会 403）。");
+        return Ok(None);
+    }
     if !std::io::stdin().is_terminal() {
         return Err(AppError::new(
             Code::KeyInvalid,
-            "标准输入不是终端，没法交互式问 key。用 --key-file <路径> 指一个文件。".to_string(),
+            "标准输入不是终端，没法交互式问 key。用 --key-file <路径> 指一个文件，\
+             或者用 --no-hunter-key / --llm-* 走自带模型。"
+                .to_string(),
         ));
     }
     println!(
@@ -1075,7 +1204,184 @@ fn read_key(args: &Args) -> AppResult<(String, Option<gateway::KeyCheckResult>)>
         ));
     }
     crate::redact::register_secret(&k);
-    Ok((k, None))
+    Ok(Some((k, None)))
+}
+
+/// 需要官方 key 的子命令（例如 `--review`）用这一条：没有 key 就报错。
+fn read_key(args: &Args) -> AppResult<(String, Option<gateway::KeyCheckResult>)> {
+    read_key_opt(args)?.ok_or_else(|| {
+        AppError::new(
+            Code::KeyInvalid,
+            "这条命令需要官方 key，用 --key-file <路径> 指一个文件。".to_string(),
+        )
+    })
+}
+
+/// 命令行把 `--llm-*` / `--no-hunter-key` 落到 `launcher.toml` 的 `[model]`。
+///
+/// 规则（方案 §4.5）：
+/// * 给了 `--llm-*` → 写 `.env`（无界面场景没有网页向导）；
+/// * 只给 `--no-hunter-key`、不给模型 → `later`，装完打印网页配置地址；
+/// * 两者都不给 → 与 0.1.25 一致，官方网关 + 写 `.env`。
+fn apply_headless_model(
+    args: &Args,
+    cfg: &mut config::LauncherConfig,
+    has_key: bool,
+) -> AppResult<()> {
+    if args.data_provider.is_some() {
+        // 值合法性在这里就拦下来，别等写进 .env 才发现
+        let dp = args.data_provider.as_deref().unwrap_or("");
+        if !matches!(dp, "akshare" | "hunter" | "none") {
+            return Err(AppError::new(
+                Code::Unknown,
+                format!("--data-provider 只认 akshare / hunter / none，收到「{dp}」。"),
+            ));
+        }
+    }
+    // 按用途模型：先解析，任何一项不认得都直接报错
+    let mut agents = std::collections::BTreeMap::new();
+    for spec in &args.llm_agent_model {
+        let Some((role, model)) = spec.split_once('=') else {
+            return Err(AppError::new(
+                Code::Unknown,
+                format!("--llm-agent-model 要写成 ROLE=模型名，收到「{spec}」。"),
+            ));
+        };
+        let role = role.trim();
+        let model = model.trim();
+        if !config::AGENT_MODEL_KEYS.contains(&role) {
+            return Err(AppError::new(
+                Code::Unknown,
+                format!(
+                    "认不得的用途「{role}」。可用：{}",
+                    config::AGENT_MODEL_KEYS.join(" / ")
+                ),
+            ));
+        }
+        if model.is_empty() {
+            return Err(AppError::new(
+                Code::Unknown,
+                format!("--llm-agent-model {role}= 后面要跟模型名。"),
+            ));
+        }
+        agents.insert(role.to_string(), model.to_string());
+    }
+
+    if !model_args_given(args) {
+        if has_key {
+            cfg.model.mode = "gateway".into();
+            cfg.model.base_url = gateway::LLM_BASE_URL.into();
+            cfg.model.model = gateway::DEFAULT_MODEL.into();
+            cfg.model.preset_id = "hunter-builtin".into();
+            cfg.model.web_manage = false;
+            cfg.model.agent_models = agents;
+        } else {
+            cfg.model.mode = "later".into();
+            cfg.model.base_url.clear();
+            cfg.model.model.clear();
+            cfg.model.preset_id.clear();
+            cfg.model.web_manage = true;
+            cfg.model.agent_models.clear();
+        }
+        return Ok(());
+    }
+
+    // 预设 → (base_url, preset_id, model_hint, sanitize, local)
+    let (base, preset_id, preset_model, sanitize, local) =
+        if let Some(id) = args.llm_preset.as_deref() {
+            let cat = crate::presets::catalog()?;
+            let p = cat.get(id).ok_or_else(|| {
+                AppError::new(
+                    Code::Unknown,
+                    format!(
+                        "认不得的 --llm-preset「{id}」。可用：{}",
+                        cat.ids().join(" / ")
+                    ),
+                )
+            })?;
+            if p.kind == "builtin" {
+                if !has_key {
+                    return Err(AppError::new(
+                        Code::KeyInvalid,
+                        "hunter-builtin 需要官方 key（--key-file 或 --no-hunter-key 之外的路径）。",
+                    ));
+                }
+                cfg.model.mode = "gateway".into();
+                cfg.model.base_url = p.base_url.clone();
+                cfg.model.model = p.model_hint.clone();
+                cfg.model.preset_id = p.id.clone();
+                cfg.model.web_manage = false;
+                cfg.model.agent_models = agents;
+                return Ok(());
+            }
+            (
+                args.llm_base_url
+                    .clone()
+                    .unwrap_or_else(|| p.base_url.clone()),
+                p.id.clone(),
+                p.model_hint.clone(),
+                p.sanitize,
+                p.kind == "local",
+            )
+        } else {
+            (
+                args.llm_base_url.clone().unwrap_or_default(),
+                String::new(),
+                String::new(),
+                false,
+                false,
+            )
+        };
+    let mut model = args
+        .llm_model
+        .clone()
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or(preset_model);
+
+    let key = match &args.llm_key_file {
+        Some(p) => read_key_file(p, "模型 key")?,
+        None => String::new(),
+    };
+    if base.trim().is_empty() {
+        return Err(AppError::new(
+            Code::Unknown,
+            "自带模型至少要给 --llm-preset 或 --llm-base-url。".to_string(),
+        ));
+    }
+    let is_local = local || gateway::is_local_base(&base);
+    if key.trim().is_empty() && !is_local {
+        return Err(AppError::new(
+            Code::KeyInvalid,
+            "这个模型地址需要 key，用 --llm-key-file <路径> 给一把。".to_string(),
+        ));
+    }
+    if model.trim().is_empty() {
+        // 预设里没有写死模型名（避免过期）—— 真去 /models 读一个
+        println!("  预设没带模型名，正在从 {base} 读取模型列表…");
+        let r = gateway::list_models(&base, &key, Duration::from_secs(20));
+        if !r.ok || r.models.is_empty() {
+            return Err(AppError::new(
+                Code::KeyInvalid,
+                format!("读不到模型列表：{} 用 --llm-model 指定模型名。", r.message),
+            ));
+        }
+        model = r.models[0].clone();
+        println!("  用列表里的第一个模型：{model}");
+    }
+    cfg.model.mode = "own".into();
+    cfg.model.base_url = base.trim().trim_end_matches('/').to_string();
+    cfg.model.model = model.trim().to_string();
+    cfg.model.schema_sanitize = sanitize;
+    cfg.model.preset_id = preset_id;
+    cfg.model.web_manage = false;
+    cfg.model.agent_models = agents;
+    crate::linfo!(
+        "命令行自带模型：preset={} 地址={} 模型={}（不打印 key）",
+        cfg.model.preset_id,
+        crate::http::host_of(&cfg.model.base_url),
+        cfg.model.model
+    );
+    Ok(())
 }
 
 // ── 其它子命令 ────────────────────────────────────────────────────────────
@@ -3037,6 +3343,46 @@ mod tests {
         assert_eq!(x.tag.as_deref(), Some("1.1.0"));
         assert!(x.yes);
         assert!(x.action.is_none());
+    }
+
+    /// v0.1.26：无界面安装可以不带官方 key，模型参数与数据源参数都要解析出来。
+    #[test]
+    fn 无界面模型参数解析() {
+        let x = a(&[
+            "--headless",
+            "--no-hunter-key",
+            "--llm-preset",
+            "deepseek",
+            "--llm-base-url",
+            "https://api.deepseek.com/v1",
+            "--llm-model",
+            "deepseek-chat",
+            "--llm-key-file",
+            "/tmp/model-key",
+            "--llm-agent-model",
+            "AGENT_SUB_RESEARCH_MODEL=deepseek-reasoner",
+            "--llm-agent-model",
+            "ASSISTANT_MODEL_COMPRESS=deepseek-chat",
+            "--data-provider",
+            "akshare",
+        ]);
+        assert!(x.no_hunter_key);
+        assert_eq!(x.llm_preset.as_deref(), Some("deepseek"));
+        assert_eq!(
+            x.llm_base_url.as_deref(),
+            Some("https://api.deepseek.com/v1")
+        );
+        assert_eq!(x.llm_model.as_deref(), Some("deepseek-chat"));
+        assert_eq!(x.llm_key_file.as_deref(), Some("/tmp/model-key"));
+        assert_eq!(x.llm_agent_model.len(), 2);
+        assert_eq!(x.data_provider.as_deref(), Some("akshare"));
+        assert!(model_args_given(&x));
+        assert!(
+            HELP.contains("--no-hunter-key") && HELP.contains("--llm-preset"),
+            "帮助里要能查到新参数"
+        );
+        // 只给 --no-hunter-key 不算「自己给了模型」—— 那条路会落到「稍后配置」
+        assert!(!model_args_given(&a(&["--headless", "--no-hunter-key"])));
     }
 
     /// `--code` 让命令行也能按指定错误码跑一遍规则层

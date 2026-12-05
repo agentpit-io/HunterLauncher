@@ -6,6 +6,7 @@
 //! **红线 1**：这里没有任何假数据。拿不到就返回 `Err` 或者字段为 `null`，由界面显示「—」。
 //! **红线 2**：key 只往 `~/.hunter/app/.env`（600）与进程内存里去，不回显、不进日志。
 
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -452,6 +453,11 @@ pub struct KeptKey {
     /// 这一档 `present` 是假（沿用不了，照常让用户填），但**界面上要说一句**：
     /// 用户留着东西、启动器却当没看见，是 F3 原来那个坏法的另一个版本。
     pub bad_shape: bool,
+    /// 上次用的是自己的模型时，`.env` 里留着的地址 / 模型名（v0.1.26）。
+    /// key 本身不回传，只说明在不在。
+    pub own_base_url: String,
+    pub own_model: String,
+    pub own_key_present: bool,
 }
 
 /// 安装向导的 key 页先问一句：上次有没有留下一把能用的 key。
@@ -466,8 +472,31 @@ pub struct KeptKey {
 pub async fn kept_key(app: tauri::AppHandle) -> Result<KeptKey> {
     blocking(move || {
         let path = crate::redact::mask_home(&crate::paths::env_file().to_string_lossy());
+        // v0.1.26：就算没有官方 key，也要能告诉界面「上次用的是你自己的模型」。
+        let env = crate::config::parse_env_file(&crate::paths::env_file());
+        let own_base_url = env
+            .get("LLM_BASE_URL")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default();
+        let own_model = env
+            .get("LLM_DEFAULT_MODEL")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default();
+        let own_key_present = env
+            .get("LLM_API_KEY")
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
         let k = match crate::config::kept_hunter_key_state() {
-            crate::config::KeptKeyState::Absent => return Ok(KeptKey::default()),
+            crate::config::KeptKeyState::Absent => {
+                return Ok(KeptKey {
+                    own_base_url,
+                    own_model,
+                    own_key_present,
+                    ..KeptKey::default()
+                })
+            }
             crate::config::KeptKeyState::BadShape(masked) => {
                 crate::lwarn!("上次保留的 key 形状不对，沿用不了");
                 return Ok(KeptKey {
@@ -476,6 +505,9 @@ pub async fn kept_key(app: tauri::AppHandle) -> Result<KeptKey> {
                     path,
                     check: None,
                     bad_shape: true,
+                    own_base_url,
+                    own_model,
+                    own_key_present,
                 });
             }
             crate::config::KeptKeyState::Usable(k) => k,
@@ -491,15 +523,18 @@ pub async fn kept_key(app: tauri::AppHandle) -> Result<KeptKey> {
             path,
             check: Some(r),
             bad_shape: false,
+            own_base_url,
+            own_model,
+            own_key_present,
         })
     })
     .await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelChoice {
-    /// gateway | own
+    /// gateway | own | later
     pub mode: String,
     #[serde(default)]
     pub base_url: String,
@@ -507,51 +542,181 @@ pub struct ModelChoice {
     pub model: String,
     #[serde(default)]
     pub api_key: String,
+    /// 选中的预设卡 id（见 `src/assets/llm-providers.json`）
+    #[serde(default)]
+    pub preset_id: String,
+    /// 用户手选的 schema 清洗；不传则用检测建议值
+    #[serde(default)]
+    pub sanitize: Option<bool>,
+    /// 装完后允许在网页里更换模型（true = `.env` 的 `LLM_*` 留空）
+    #[serde(default)]
+    pub web_manage: bool,
+    /// P1 按用途模型
+    #[serde(default)]
+    pub agent_models: BTreeMap<String, String>,
 }
 
-/// 选模型。自带 key 模式下会**真发一次请求**做连通性检查（里程碑要求 3）。
+/// 自带模型 key 的读取顺序：请求里带的 → 上一次写在 `.env` 里的那把
+/// （只在 BASE_URL 没变时沿用 —— 换了服务商还用旧 key 只会得到一条 401）。
+fn model_key_or_kept(choice: &ModelChoice) -> String {
+    let k = choice.api_key.trim();
+    if !k.is_empty() {
+        return k.to_string();
+    }
+    let m = config::parse_env_file(&crate::paths::env_file());
+    let same_base = m
+        .get("LLM_BASE_URL")
+        .map(|b| b.trim().trim_end_matches('/') == choice.base_url.trim().trim_end_matches('/'))
+        .unwrap_or(false);
+    if !same_base {
+        return String::new();
+    }
+    m.get("LLM_API_KEY").cloned().unwrap_or_default()
+}
+
+fn save_own_choice(
+    st: &AppState,
+    cfg: &mut LauncherConfig,
+    choice: &ModelChoice,
+    key: &str,
+    sanitize: bool,
+) {
+    cfg.model.mode = "own".into();
+    cfg.model.base_url = choice.base_url.trim().trim_end_matches('/').to_string();
+    cfg.model.model = choice.model.trim().to_string();
+    cfg.model.schema_sanitize = choice.sanitize.unwrap_or(sanitize);
+    cfg.model.preset_id = choice.preset_id.clone();
+    cfg.model.web_manage = choice.web_manage;
+    cfg.model.agent_models = choice.agent_models.clone();
+    if !key.is_empty() {
+        st.set_own_key(key);
+    }
+}
+
+/// 只做检测，不改任何配置（模型页的「检测三项」按钮）。
+#[tauri::command]
+pub async fn test_model(choice: ModelChoice) -> Result<gateway::OwnKeyCheck> {
+    blocking(move || {
+        let key = model_key_or_kept(&choice);
+        let r = gateway::check_own_key(
+            &choice.base_url,
+            &choice.model,
+            &key,
+            Duration::from_secs(30),
+        );
+        crate::linfo!(
+            "模型检测（未保存）：ok={} 连通={} 对话={} 工具={} local={}",
+            r.ok,
+            r.connectivity.ok,
+            r.chat.ok,
+            r.tools.ok,
+            r.local
+        );
+        Ok(r)
+    })
+    .await
+}
+
+/// 拉模型列表（模型页的「读取模型列表」）。只发 `GET {base}/models`，不改配置。
+#[tauri::command]
+pub async fn list_models(base_url: String, api_key: String) -> Result<gateway::ModelListResult> {
+    blocking(move || {
+        let key = if api_key.trim().is_empty() {
+            let m = config::parse_env_file(&crate::paths::env_file());
+            let same_base = m
+                .get("LLM_BASE_URL")
+                .map(|b| b.trim().trim_end_matches('/') == base_url.trim().trim_end_matches('/'))
+                .unwrap_or(false);
+            if same_base {
+                m.get("LLM_API_KEY").cloned().unwrap_or_default()
+            } else {
+                String::new()
+            }
+        } else {
+            api_key
+        };
+        let r = gateway::list_models(&base_url, &key, Duration::from_secs(20));
+        crate::linfo!("读取模型列表：ok={} 共 {} 个", r.ok, r.models.len());
+        Ok(r)
+    })
+    .await
+}
+
+/// 选模型。自带 key 模式下会**真发三项请求**做检测，只有通过才落配置。
 #[tauri::command]
 pub async fn set_model(app: tauri::AppHandle, choice: ModelChoice) -> Result<gateway::OwnKeyCheck> {
     blocking(move || {
         let st = state(&app);
         let mut cfg = st.config();
-        if choice.mode == "own" {
-            let r = gateway::check_own_key(
-                &choice.base_url,
-                &choice.model,
-                &choice.api_key,
-                Duration::from_secs(30),
-            );
-            crate::linfo!(
-                "自带 key 连通性检查：ok={} via={:?} sanitize={}",
-                r.ok,
-                r.via,
-                r.schema_sanitize
-            );
-            if r.ok {
-                cfg.model.mode = "own".into();
-                cfg.model.base_url = choice.base_url.trim_end_matches('/').to_string();
-                cfg.model.model = choice.model.clone();
-                cfg.model.schema_sanitize = r.schema_sanitize;
-                st.set_own_key(&choice.api_key);
-                let _ = cfg.save();
-                st.set_config(cfg);
+        match choice.mode.as_str() {
+            "own" => {
+                let key = model_key_or_kept(&choice);
+                let r = gateway::check_own_key(
+                    &choice.base_url,
+                    &choice.model,
+                    &key,
+                    Duration::from_secs(30),
+                );
+                crate::linfo!(
+                    "自带 key 三项检测：ok={} 连通={} 对话={} 工具={} sanitize={}",
+                    r.ok,
+                    r.connectivity.ok,
+                    r.chat.ok,
+                    r.tools.ok,
+                    r.schema_sanitize
+                );
+                if r.ok {
+                    save_own_choice(&st, &mut cfg, &choice, &key, r.schema_sanitize);
+                    cfg.save()?;
+                    st.set_config(cfg);
+                }
+                Ok(r)
             }
-            Ok(r)
-        } else {
-            cfg.model.mode = "gateway".into();
-            cfg.model.base_url = gateway::LLM_BASE_URL.into();
-            cfg.model.model = gateway::DEFAULT_MODEL.into();
-            cfg.model.schema_sanitize = false;
-            let _ = cfg.save();
-            st.set_config(cfg);
-            Ok(gateway::OwnKeyCheck {
-                ok: true,
-                via: Some("gateway".into()),
-                message: format!("用 Hunter 内置额度网关 · 模型 {}", gateway::DEFAULT_MODEL),
-                schema_sanitize: false,
-                models: vec![gateway::DEFAULT_MODEL.into(), "hunter-deep".into()],
-            })
+            "later" => {
+                cfg.model.mode = "later".into();
+                cfg.model.base_url.clear();
+                cfg.model.model.clear();
+                cfg.model.preset_id.clear();
+                cfg.model.agent_models.clear();
+                cfg.model.web_manage = true;
+                cfg.save()?;
+                st.set_config(cfg);
+                Ok(gateway::OwnKeyCheck::without_probe(
+                    true,
+                    "先不配置模型；装完打开网页首启向导再选。".into(),
+                    false,
+                    Vec::new(),
+                ))
+            }
+            "gateway" => {
+                if st.hunter_key().is_none() {
+                    return Ok(gateway::OwnKeyCheck::without_probe(
+                        false,
+                        "使用官方内置额度需要先填一把官方 key；也可以选下面的自带模型。".into(),
+                        false,
+                        Vec::new(),
+                    ));
+                }
+                cfg.model.mode = "gateway".into();
+                cfg.model.base_url = gateway::LLM_BASE_URL.into();
+                cfg.model.model = gateway::DEFAULT_MODEL.into();
+                cfg.model.schema_sanitize = false;
+                cfg.model.preset_id = "hunter-builtin".into();
+                cfg.model.web_manage = choice.web_manage;
+                cfg.model.agent_models = choice.agent_models.clone();
+                cfg.save()?;
+                st.set_config(cfg);
+                Ok(gateway::OwnKeyCheck::without_probe(
+                    true,
+                    format!("用 Hunter 内置额度网关 · 模型 {}", gateway::DEFAULT_MODEL),
+                    false,
+                    vec![gateway::DEFAULT_MODEL.into(), "hunter-deep".into()],
+                ))
+            }
+            other => Err(AppError::new(
+                Code::Unknown,
+                format!("认不得的模型模式「{other}」。"),
+            )),
         }
     })
     .await
@@ -591,6 +756,7 @@ pub fn start_install(app: tauri::AppHandle, registry_id: Option<String>) -> Resu
                 crate::linfo!("{l}");
                 let _ = handle.emit(EV_LOG, l.to_string());
             }),
+            data_provider: None,
         };
 
         let h2 = handle.clone();
@@ -1131,6 +1297,21 @@ pub struct LauncherSettings {
     pub model_base_url: String,
     #[serde(default)]
     pub model_name: String,
+    /// 现在有没有官方 key（决定模型页「官方内置额度」那张卡能不能点）
+    #[serde(default)]
+    pub has_hunter_key: bool,
+    /// 当前模型是不是由 `.env` 锁定（上游规则：三非空即锁）
+    #[serde(default)]
+    pub model_env_locked: bool,
+    /// 装完后允许在网页里更换模型（v0.1.26）
+    #[serde(default)]
+    pub model_web_manage: bool,
+    /// 选中的预设卡 id
+    #[serde(default)]
+    pub model_preset_id: String,
+    /// P1 按用途模型（变量名 → 模型名），给设置页回显
+    #[serde(default)]
+    pub model_agent_models: BTreeMap<String, String>,
     /// 当前镜像源的完整前缀（自定义源时界面要显示它）
     #[serde(default)]
     pub registry_prefix: String,
@@ -1191,8 +1372,10 @@ pub struct LauncherSettings {
 #[tauri::command]
 pub async fn read_settings(app: tauri::AppHandle) -> Result<LauncherSettings> {
     blocking(move || {
-        let c = state(&app).config();
-        Ok(to_settings(&c))
+        let st = state(&app);
+        let has_key = st.hunter_key().is_some();
+        let c = st.config();
+        Ok(to_settings(&c, has_key))
     })
     .await
 }
@@ -1320,12 +1503,13 @@ pub async fn write_settings(
             .to_string();
         c.save()?;
         st.set_config(c.clone());
-        Ok(to_settings(&c))
+        let has_key = st.hunter_key().is_some();
+        Ok(to_settings(&c, has_key))
     })
     .await
 }
 
-fn to_settings(c: &LauncherConfig) -> LauncherSettings {
+fn to_settings(c: &LauncherConfig, has_hunter_key: bool) -> LauncherSettings {
     LauncherSettings {
         locale: c.launcher.locale.clone(),
         // 读的是**系统里真实的自启项**，不是配置文件里记的
@@ -1339,6 +1523,11 @@ fn to_settings(c: &LauncherConfig) -> LauncherSettings {
         model_mode: c.model.mode.clone(),
         model_base_url: c.model.base_url.clone(),
         model_name: c.model.model.clone(),
+        has_hunter_key,
+        model_env_locked: config::env_llm_locked(),
+        model_web_manage: c.model.web_manage,
+        model_preset_id: c.model.preset_id.clone(),
+        model_agent_models: c.model.agent_models.clone(),
         registry_prefix: c.hunter.registry_prefix.clone(),
         // 现状，不是配置里的意图（红线 1）
         web_lan_exposed: crate::config::WebBind::detect().lan_exposed(),
@@ -1506,32 +1695,86 @@ pub async fn switch_model(app: tauri::AppHandle, choice: ModelChoice) -> Result<
     blocking(move || {
         let st = state(&app);
         let mut cfg = st.config();
-        if choice.mode == "own" {
-            let r = gateway::check_own_key(
-                &choice.base_url,
-                &choice.model,
-                &choice.api_key,
-                Duration::from_secs(30),
-            );
-            crate::linfo!("切自带 key：连通性 ok={} via={:?}", r.ok, r.via);
-            if !r.ok {
-                return Err(AppError::new(Code::KeyInvalid, r.message));
+        // P1：设置页切主模型时没有按用途模型那一栏 —— 旧值要保留，
+        // 否则用户每切一次主模型，十个用途的配置就被清空一次。
+        // 向导那条路（`set_model`）不这么做：那里「空」就是「跟随主模型」。
+        let mut choice = choice;
+        if choice.mode == "own"
+            && choice.agent_models.is_empty()
+            && !cfg.model.agent_models.is_empty()
+        {
+            choice.agent_models = cfg.model.agent_models.clone();
+        }
+        match choice.mode.as_str() {
+            "own" => {
+                let key = model_key_or_kept(&choice);
+                let r = gateway::check_own_key(
+                    &choice.base_url,
+                    &choice.model,
+                    &key,
+                    Duration::from_secs(30),
+                );
+                crate::linfo!(
+                    "切自带 key：ok={} 连通={} 对话={} 工具={}",
+                    r.ok,
+                    r.connectivity.ok,
+                    r.chat.ok,
+                    r.tools.ok
+                );
+                if !r.ok {
+                    return Err(AppError::new(Code::KeyInvalid, r.message));
+                }
+                save_own_choice(&st, &mut cfg, &choice, &key, r.schema_sanitize);
             }
-            cfg.model.mode = "own".into();
-            cfg.model.base_url = choice.base_url.trim_end_matches('/').to_string();
-            cfg.model.model = choice.model.clone();
-            cfg.model.schema_sanitize = r.schema_sanitize;
-            st.set_own_key(&choice.api_key);
-        } else {
-            cfg.model.mode = "gateway".into();
-            cfg.model.base_url = gateway::LLM_BASE_URL.into();
-            cfg.model.model = gateway::DEFAULT_MODEL.into();
-            cfg.model.schema_sanitize = false;
+            "later" => {
+                cfg.model.mode = "later".into();
+                cfg.model.base_url.clear();
+                cfg.model.model.clear();
+                cfg.model.preset_id.clear();
+                cfg.model.agent_models.clear();
+                cfg.model.web_manage = true;
+            }
+            _ => {
+                if st.hunter_key().is_none() {
+                    return Err(AppError::new(
+                        Code::KeyInvalid,
+                        "使用官方内置额度需要先填一把官方 key。",
+                    ));
+                }
+                cfg.model.mode = "gateway".into();
+                cfg.model.base_url = gateway::LLM_BASE_URL.into();
+                cfg.model.model = gateway::DEFAULT_MODEL.into();
+                cfg.model.schema_sanitize = false;
+                cfg.model.preset_id = "hunter-builtin".into();
+                cfg.model.web_manage = choice.web_manage;
+                cfg.model.agent_models = choice.agent_models.clone();
+            }
         }
         cfg.save()?;
         st.set_config(cfg);
         let msg = flow::apply_model_change(&st)?;
         crate::linfo!("模型模式切换完成：{msg}");
+        Ok(msg)
+    })
+    .await
+}
+
+/// **改为网页管理**（v0.1.26）：把 `.env` 里的 `LLM_*` 与按用途模型清空，
+/// 让上游的网页向导重新可写，然后重建 api / daemon / llm-shim。
+///
+/// 清空的是**环境变量**，不是用户的模型配置本身 —— 网页里保存的配置在数据库里，
+/// 这一操作只是把「环境变量优先」的那一层拿掉。
+#[tauri::command]
+pub async fn clear_model_env(app: tauri::AppHandle) -> Result<String> {
+    blocking(move || {
+        let st = state(&app);
+        let mut cfg = st.config();
+        cfg.model.web_manage = true;
+        cfg.model.agent_models.clear();
+        cfg.save()?;
+        st.set_config(cfg);
+        let msg = flow::apply_model_change(&st)?;
+        crate::linfo!("已改为网页管理模型：{msg}");
         Ok(msg)
     })
     .await
@@ -2912,7 +3155,8 @@ pub async fn assist_consent(
                 if allow { "允许" } else { "不允许" }
             ),
         );
-        Ok(to_settings(&cfg))
+        let has_key = st.hunter_key().is_some();
+        Ok(to_settings(&cfg, has_key))
     })
     .await
 }
@@ -3211,6 +3455,7 @@ pub fn assist_auto_start(app: tauri::AppHandle, registry_id: Option<String>) -> 
         let opts = InstallOptions {
             registry: registry_id,
             tag: flow::install_tag(&cfg.hunter.tag, |l| crate::linfo!("{l}")),
+            data_provider: None,
         };
         let bus = std::sync::Arc::new(crate::assist::events::Bus::new(
             Box::new(TauriSink(handle.clone())),

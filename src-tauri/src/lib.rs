@@ -59,6 +59,7 @@ pub mod netproxy;
 pub mod offline;
 pub mod paths;
 pub mod ports;
+pub mod presets;
 pub mod proc;
 pub mod redact;
 pub mod registry;
@@ -163,6 +164,8 @@ pub fn run() {
             commands::validate_key,
             commands::kept_key,
             commands::set_model,
+            commands::test_model,
+            commands::list_models,
             commands::probe_registries,
             commands::start_install,
             commands::cancel_install,
@@ -180,6 +183,7 @@ pub fn run() {
             commands::telemetry_clear,
             commands::set_autostart,
             commands::switch_model,
+            commands::clear_model_env,
             commands::diagnostics_sections,
             commands::export_diagnostics,
             commands::feedback_issue_url,

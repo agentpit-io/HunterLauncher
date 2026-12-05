@@ -367,157 +367,509 @@ pub fn parse_models(v: &serde_json::Value) -> Vec<ModelAlias> {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ProbeItem {
+    pub ok: bool,
+    /// 前一项失败、这一项根本没发请求（界面显示「未检测」而不是红叉）
+    pub skipped: bool,
+    pub message: String,
+    pub elapsed_ms: u64,
+}
+
+impl ProbeItem {
+    fn skipped(why: &str) -> Self {
+        Self {
+            ok: false,
+            skipped: true,
+            message: why.to_string(),
+            elapsed_ms: 0,
+        }
+    }
+}
+
+impl OwnKeyCheck {
+    /// 「没有发请求」的结论（官方网关 / 稍后配置）。三项都标成未检测，
+    /// 界面上不会出现假勾。
+    pub fn without_probe(ok: bool, message: String, sanitize: bool, models: Vec<String>) -> Self {
+        Self {
+            ok,
+            via: Some(if ok { "gateway" } else { "none" }.to_string()),
+            message,
+            schema_sanitize: sanitize,
+            models,
+            connectivity: ProbeItem::skipped("这一档没有发检测请求"),
+            chat: ProbeItem::skipped("这一档没有发检测请求"),
+            tools: ProbeItem::skipped("这一档没有发检测请求"),
+            local: false,
+            key_required: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OwnKeyCheck {
     pub ok: bool,
     /// 真跑通的那条路径：`models` 或 `chat`
     pub via: Option<String>,
     pub message: String,
-    /// 是不是自动开了 LLM_SCHEMA_SANITIZE
+    /// 建议打开的 schema 清洗（预设 / 模型名 / 主机名）
     pub schema_sanitize: bool,
     /// `/v1/models` 能列出来时，顺手把模型名列回去
+    pub models: Vec<String>,
+    /// ① 连通：拿到任何 HTTP 应答就算通（401 也算 —— 地址是可达的）
+    pub connectivity: ProbeItem,
+    /// ② 对话：真的发一条 `max_tokens=16` 的请求并读到非空正文
+    pub chat: ProbeItem,
+    /// ③ 工具调用：带一个最简工具定义，检查是否返回 `tool_calls`
+    pub tools: ProbeItem,
+    /// 这个地址是不是本机 / 私有网段（本机模型允许空 key 与 http://）
+    pub local: bool,
+    /// 这次检测用不用得上 key（本机模型为 false）
+    pub key_required: bool,
+}
+
+/// 自带 key 模式的检测结果（只拉模型列表，不落任何配置）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelListResult {
+    pub ok: bool,
+    pub message: String,
     pub models: Vec<String>,
 }
 
 /// DeepSeek 的 OpenAI 兼容接口对 JSON Schema 的支持有出入，要开 `LLM_SCHEMA_SANITIZE=1`
-/// （方案 §5.4 明确要求）。判断依据只看 BASE_URL 的主机名，不猜模型名。
-pub fn needs_schema_sanitize(base_url: &str) -> bool {
-    crate::http::host_of(base_url)
-        .to_ascii_lowercase()
-        .contains("deepseek")
+/// （方案 §5.4 明确要求）。判断依据是「主机名或模型名里出现 deepseek」——
+/// 0.1.25 只看主机名，模型名带 deepseek（例如经聚合网关）时会漏。
+pub fn needs_schema_sanitize(base_url: &str, model: &str) -> bool {
+    let host = crate::http::host_of(base_url).to_ascii_lowercase();
+    host.contains("deepseek") || model.to_ascii_lowercase().contains("deepseek")
 }
 
-/// 自带 key 模式的**真实连通性检查**（里程碑要求 3）。
-///
-/// 先试 `GET {base}/models`；有些兼容服务没开这个接口，再退而求其次发一次
-/// 最小的 `POST {base}/chat/completions`（`max_tokens: 1`）。两条都不通才算失败。
-/// 真发了一次请求，所以结论是真的 —— 不做「格式看起来对就算通过」那种假检查。
-pub fn check_own_key(base_url: &str, model: &str, api_key: &str, timeout: Duration) -> OwnKeyCheck {
-    let sanitize = needs_schema_sanitize(base_url);
-    let base = base_url.trim_end_matches('/');
-    if base.is_empty() || model.trim().is_empty() || api_key.trim().is_empty() {
-        return OwnKeyCheck {
+/// 本机 / 私有网段地址：允许空 key 与 `http://`（Ollama、vLLM、LM Studio）。
+pub fn is_local_base(base_url: &str) -> bool {
+    let host = crate::http::host_of(base_url).to_ascii_lowercase();
+    let host = host.split(':').next().unwrap_or(&host).to_string();
+    if host == "localhost" || host == "host.docker.internal" || host == "::1" {
+        return true;
+    }
+    if host.ends_with(".local") || host.ends_with(".internal") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => v6.is_loopback(),
+        };
+    }
+    false
+}
+
+fn empty_check(sanitize: bool, local: bool, message: String) -> OwnKeyCheck {
+    OwnKeyCheck {
+        ok: false,
+        via: None,
+        message,
+        schema_sanitize: sanitize,
+        models: Vec::new(),
+        connectivity: ProbeItem::skipped("没有发起请求"),
+        chat: ProbeItem::skipped("没有发起请求"),
+        tools: ProbeItem::skipped("没有发起请求"),
+        local,
+        key_required: !local,
+    }
+}
+
+fn model_list_of(v: &serde_json::Value) -> Vec<String> {
+    parse_models(v).into_iter().map(|m| m.id).collect()
+}
+
+/// 拉一次 `GET {base}/models`。成功返回模型名；失败给真实原因（不编）。
+pub fn list_models(base_url: &str, api_key: &str, timeout: Duration) -> ModelListResult {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return ModelListResult {
             ok: false,
-            via: None,
-            message: "BASE_URL、模型名、API Key 三项都要填。".to_string(),
-            schema_sanitize: sanitize,
+            message: "先填 BASE_URL。".into(),
             models: Vec::new(),
         };
     }
     if !base.starts_with("https://") && !base.starts_with("http://") {
-        return OwnKeyCheck {
+        return ModelListResult {
             ok: false,
-            via: None,
-            message: "BASE_URL 要以 https:// 开头（少数自建服务可能是 http://）。".to_string(),
-            schema_sanitize: sanitize,
+            message: "BASE_URL 要以 http:// 或 https:// 开头。".into(),
+            models: Vec::new(),
+        };
+    }
+    let local = is_local_base(base);
+    if api_key.trim().is_empty() && !local {
+        return ModelListResult {
+            ok: false,
+            message: "这个地址需要 API key 才能读取模型列表；本机模型才可以留空。".into(),
             models: Vec::new(),
         };
     }
     crate::redact::register_secret(api_key);
-    let auth = format!("Bearer {api_key}");
-
-    // ① GET /models
+    let auth = format!("Bearer {}", api_key.trim());
     match crate::http::get(
         &format!("{base}/models"),
         &[("Authorization", &auth)],
         timeout,
     ) {
         Ok(r) if r.ok() => {
-            let models: Vec<String> = r
-                .json()
-                .map(|v| parse_models(&v).into_iter().map(|m| m.id).collect())
-                .unwrap_or_default();
-            let hit = models.iter().any(|m| m == model);
+            let models = r.json().map(|v| model_list_of(&v)).unwrap_or_default();
             let message = if models.is_empty() {
                 format!(
-                    "连通。{} 接受了这把 key（/models 返回 200）。",
+                    "{} 返回了 200，但响应里没有模型列表。请手填模型名。",
                     crate::http::host_of(base)
-                )
-            } else if hit {
-                format!(
-                    "连通，而且模型 {model} 就在列表里（共 {} 个）。",
-                    models.len()
                 )
             } else {
                 format!(
-                    "连通，但 /models 列出的 {} 个模型里没有 {model}。名字可能写错了 —— 仍然可以继续，真用起来才知道。",
+                    "从 {} 读到 {} 个模型。",
+                    crate::http::host_of(base),
                     models.len()
                 )
             };
-            return OwnKeyCheck {
-                ok: true,
-                via: Some("models".into()),
+            ModelListResult {
+                ok: !models.is_empty(),
                 message,
-                schema_sanitize: sanitize,
                 models,
-            };
+            }
         }
-        Ok(r) if r.status == 401 || r.status == 403 => {
-            return OwnKeyCheck {
-                ok: false,
-                via: None,
-                message: format!(
-                    "{} 拒绝了这把 key（HTTP {}）。",
-                    crate::http::host_of(base),
-                    r.status
-                ),
-                schema_sanitize: sanitize,
-                models: Vec::new(),
-            };
-        }
-        Ok(_) => {} // 404 之类 → 试第二条路
-        Err(e) => {
-            return OwnKeyCheck {
-                ok: false,
-                via: None,
-                message: format!("连不上 {}：{}", crate::http::host_of(base), e.msg),
-                schema_sanitize: sanitize,
-                models: Vec::new(),
-            };
-        }
-    }
-
-    // ② POST /chat/completions，最小请求
-    let body = serde_json::json!({
-        "model": model,
-        "messages": [{"role": "user", "content": "hi"}],
-        "max_tokens": 1,
-    });
-    match crate::http::post_json(
-        &format!("{base}/chat/completions"),
-        &[("Authorization", &auth)],
-        &body,
-        timeout,
-    ) {
-        Ok(r) if r.ok() => OwnKeyCheck {
-            ok: true,
-            via: Some("chat".into()),
+        Ok(r) if r.status == 401 || r.status == 403 => ModelListResult {
+            ok: false,
             message: format!(
-                "连通。{} 上的 {model} 真的回了一次（这一次消耗了你自己额度里的几个 token）。",
-                crate::http::host_of(base)
+                "{} 拒绝了这把 key（HTTP {}）：{}",
+                crate::http::host_of(base),
+                r.status,
+                first_line(&r.body)
             ),
-            schema_sanitize: sanitize,
             models: Vec::new(),
         },
-        Ok(r) => OwnKeyCheck {
+        Ok(r) if r.status == 404 => ModelListResult {
             ok: false,
-            via: None,
+            message: "这个服务商没有提供 /models 接口，请手填模型名。".into(),
+            models: Vec::new(),
+        },
+        Ok(r) => ModelListResult {
+            ok: false,
             message: format!(
                 "{} 返回 HTTP {}：{}",
                 crate::http::host_of(base),
                 r.status,
                 first_line(&r.body)
             ),
-            schema_sanitize: sanitize,
             models: Vec::new(),
         },
-        Err(e) => OwnKeyCheck {
+        Err(e) => ModelListResult {
             ok: false,
-            via: None,
             message: format!("连不上 {}：{}", crate::http::host_of(base), e.msg),
-            schema_sanitize: sanitize,
             models: Vec::new(),
         },
     }
+}
+
+/// 自带 key 模式的**三项真实检测**（v0.1.26，与上游网页向导同一口径）：
+///
+/// 1. 连通：`GET {base}/models` —— 拿到任何 HTTP 应答就算地址可达；
+/// 2. 对话：`POST {base}/chat/completions`，`max_tokens=16`，读到非空正文；
+/// 3. 工具调用：带一个最简工具定义，检查响应里有没有 `tool_calls`。
+///
+/// 前一项失败就停（连不上还发对话请求只会白等三次超时），后面的项标成
+/// `skipped` 并在界面上写「前一项失败，未检测」——不做假勾。
+///
+/// 本机模型（Ollama / vLLM）允许空 key，只做前两项；工具项标 `skipped`，
+/// 卡片上写明「本机模型未做工具调用检测」。
+pub fn check_own_key(base_url: &str, model: &str, api_key: &str, timeout: Duration) -> OwnKeyCheck {
+    let base = base_url.trim().trim_end_matches('/');
+    let model = model.trim();
+    let local = is_local_base(base);
+    let sanitize = needs_schema_sanitize(base, model);
+    let key_required = !local;
+    if base.is_empty() || model.is_empty() {
+        return empty_check(sanitize, local, "BASE_URL 与模型名两项都要填。".into());
+    }
+    if !base.starts_with("https://") && !base.starts_with("http://") {
+        return empty_check(
+            sanitize,
+            local,
+            "BASE_URL 要以 http:// 或 https:// 开头（本机服务常用 http://）。".into(),
+        );
+    }
+    if key_required && api_key.trim().is_empty() {
+        return empty_check(
+            sanitize,
+            local,
+            "这个地址需要 API key；本机模型（Ollama / vLLM）才可以留空。".into(),
+        );
+    }
+    if !api_key.trim().is_empty() {
+        crate::redact::register_secret(api_key);
+    }
+    let auth = format!("Bearer {}", api_key.trim());
+    let host = crate::http::host_of(base);
+
+    // ① 连通
+    let t0 = std::time::Instant::now();
+    let mut models: Vec<String> = Vec::new();
+    let connectivity = match crate::http::get(
+        &format!("{base}/models"),
+        &[("Authorization", &auth)],
+        timeout,
+    ) {
+        Ok(r) => {
+            let ms = t0.elapsed().as_millis() as u64;
+            if r.ok() {
+                models = r.json().map(|v| model_list_of(&v)).unwrap_or_default();
+            }
+            let msg = if r.ok() {
+                if models.is_empty() {
+                    format!("{host} 可达，但 /models 没有返回模型列表。")
+                } else {
+                    format!("{host} 可达，读到 {} 个模型。", models.len())
+                }
+            } else if r.status == 401 || r.status == 403 {
+                format!("{host} 可达，但这把 key 没有被接受（HTTP {}）。", r.status)
+            } else if r.status == 404 {
+                format!("{host} 可达（该服务没有提供 /models 接口）。")
+            } else {
+                format!("{host} 可达，但 /models 返回 HTTP {}。", r.status)
+            };
+            ProbeItem {
+                ok: true,
+                skipped: false,
+                message: msg,
+                elapsed_ms: ms,
+            }
+        }
+        Err(e) => ProbeItem {
+            ok: false,
+            skipped: false,
+            message: format!("连不上 {host}：{}", e.msg),
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+        },
+    };
+
+    if !connectivity.ok {
+        let msg = connectivity.message.clone();
+        return OwnKeyCheck {
+            ok: false,
+            via: None,
+            message: msg,
+            schema_sanitize: sanitize,
+            models,
+            chat: ProbeItem::skipped("连通失败，未检测"),
+            tools: ProbeItem::skipped("连通失败，未检测"),
+            connectivity,
+            local,
+            key_required,
+        };
+    }
+
+    // ② 对话
+    let t1 = std::time::Instant::now();
+    let chat_body = serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "只回复两个字：收到"}],
+        "max_tokens": 16,
+    });
+    let chat = match crate::http::post_json(
+        &format!("{base}/chat/completions"),
+        &[("Authorization", &auth)],
+        &chat_body,
+        timeout,
+    ) {
+        Ok(r) if r.ok() => {
+            let text = r
+                .json()
+                .and_then(|v| {
+                    v.get("choices")
+                        .and_then(|c| c.get(0))
+                        .and_then(|c| c.get("message"))
+                        .and_then(|m| m.get("content"))
+                        .and_then(|c| c.as_str())
+                        .map(|s| s.trim().to_string())
+                })
+                .unwrap_or_default();
+            if text.is_empty() {
+                ProbeItem {
+                    ok: false,
+                    skipped: false,
+                    message: "上游回了 200，但正文是空的。常见原因是内容被放进了 reasoning 字段，或者 max_tokens 被推理过程吃光了。".into(),
+                    elapsed_ms: t1.elapsed().as_millis() as u64,
+                }
+            } else {
+                ProbeItem {
+                    ok: true,
+                    skipped: false,
+                    message: format!("收到回复：{}", truncate(&text, 60)),
+                    elapsed_ms: t1.elapsed().as_millis() as u64,
+                }
+            }
+        }
+        Ok(r) => ProbeItem {
+            ok: false,
+            skipped: false,
+            message: format!("{} 返回 HTTP {}：{}", host, r.status, first_line(&r.body)),
+            elapsed_ms: t1.elapsed().as_millis() as u64,
+        },
+        Err(e) => ProbeItem {
+            ok: false,
+            skipped: false,
+            message: format!("对话请求失败：{}", e.msg),
+            elapsed_ms: t1.elapsed().as_millis() as u64,
+        },
+    };
+
+    if !chat.ok {
+        let msg = chat.message.clone();
+        return OwnKeyCheck {
+            ok: false,
+            via: None,
+            message: msg,
+            schema_sanitize: sanitize,
+            models,
+            connectivity,
+            chat,
+            tools: ProbeItem::skipped("对话失败，未检测"),
+            local,
+            key_required,
+        };
+    }
+
+    // ③ 工具调用。本机模型空 key 时跳过：很多本地模型没开 function calling，
+    // 但用它聊天完全正常，不该因此把整条安装卡住。
+    if key_required || !api_key.trim().is_empty() {
+        let t2 = std::time::Instant::now();
+        let tools = serde_json::json!([{
+            "type": "function",
+            "function": {
+                "name": "hunter_setup_probe_quote",
+                "description": "查询某只股票的最新价格。用户问到股价时必须调用它。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"code": {"type": "string", "description": "股票代码，如 600519"}},
+                    "required": ["code"]
+                }
+            }
+        }]);
+        let tool_body = serde_json::json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "查一下 600519 现在的股价。你必须调用工具，不要凭记忆回答。"}],
+            "tools": tools,
+            "tool_choice": "auto",
+            "max_tokens": 256,
+        });
+        let tool_item = match crate::http::post_json(
+            &format!("{base}/chat/completions"),
+            &[("Authorization", &auth)],
+            &tool_body,
+            timeout,
+        ) {
+            Ok(r) if r.ok() => {
+                let names = tool_call_names(&r.json().unwrap_or(serde_json::Value::Null));
+                if names.iter().any(|n| n == "hunter_setup_probe_quote") {
+                    ProbeItem {
+                        ok: true,
+                        skipped: false,
+                        message: "模型正确调用了工具。".into(),
+                        elapsed_ms: t2.elapsed().as_millis() as u64,
+                    }
+                } else if names.is_empty() {
+                    ProbeItem {
+                        ok: false,
+                        skipped: false,
+                        message: "模型没有调用工具，直接用文字回答了。行情、K 线与深度分析都依赖工具调用，这个模型用不了。".into(),
+                        elapsed_ms: t2.elapsed().as_millis() as u64,
+                    }
+                } else {
+                    ProbeItem {
+                        ok: false,
+                        skipped: false,
+                        message: format!(
+                            "模型调用了工具，但名字不对（{}）。这通常说明网关改写了工具定义。",
+                            names.join(", ")
+                        ),
+                        elapsed_ms: t2.elapsed().as_millis() as u64,
+                    }
+                }
+            }
+            Ok(r) => ProbeItem {
+                ok: false,
+                skipped: false,
+                message: format!("{} 返回 HTTP {}：{}", host, r.status, first_line(&r.body)),
+                elapsed_ms: t2.elapsed().as_millis() as u64,
+            },
+            Err(e) => ProbeItem {
+                ok: false,
+                skipped: false,
+                message: format!("工具调用请求失败：{}", e.msg),
+                elapsed_ms: t2.elapsed().as_millis() as u64,
+            },
+        };
+        let ok = connectivity.ok && chat.ok && tool_item.ok;
+        let message = if ok {
+            "三项检测通过：连通、对话、工具调用。".to_string()
+        } else {
+            tool_item.message.clone()
+        };
+        return OwnKeyCheck {
+            ok,
+            via: if ok { Some("chat".into()) } else { None },
+            message,
+            schema_sanitize: sanitize,
+            models,
+            connectivity,
+            chat,
+            tools: tool_item,
+            local,
+            key_required,
+        };
+    }
+
+    // 本机模型 + 空 key：只做两项
+    OwnKeyCheck {
+        ok: true,
+        via: Some("chat".into()),
+        message: "本机模型连通、对话正常（工具调用未检测）。".into(),
+        schema_sanitize: sanitize,
+        models,
+        connectivity,
+        chat,
+        tools: ProbeItem::skipped("本机模型未做工具调用检测"),
+        local,
+        key_required,
+    }
+}
+
+/// 从响应体里读 `tool_calls[].function.name`（少数网关回旧的 `function_call`）。
+fn tool_call_names(v: &serde_json::Value) -> Vec<String> {
+    let Some(msg) = v
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(calls) = msg.get("tool_calls").and_then(|c| c.as_array()) {
+        for c in calls {
+            if let Some(n) = c
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|n| n.as_str())
+            {
+                out.push(n.to_string());
+            }
+        }
+    }
+    if let Some(n) = msg
+        .get("function_call")
+        .and_then(|f| f.get("name"))
+        .and_then(|n| n.as_str())
+    {
+        out.push(n.to_string());
+    }
+    out
 }
 
 /// 429 时该等几秒。先看响应头 `retry-after`，再看响应体里的 `error.retry_after`。
@@ -774,21 +1126,45 @@ mod tests {
 
     #[test]
     fn deepseek_自动开_schema_sanitize() {
-        assert!(needs_schema_sanitize("https://api.deepseek.com/v1"));
-        assert!(needs_schema_sanitize("https://API.DeepSeek.com/v1/"));
-        assert!(!needs_schema_sanitize("https://api.openai.com/v1"));
-        assert!(!needs_schema_sanitize(
-            "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        assert!(needs_schema_sanitize("https://api.deepseek.com/v1", "x"));
+        assert!(needs_schema_sanitize("https://API.DeepSeek.com/v1/", "x"));
+        // v0.1.26：主机名不认识、但模型名带 deepseek（经聚合网关）也要建议打开
+        assert!(needs_schema_sanitize(
+            "https://gw.example.com/v1",
+            "deepseek-v4-pro"
         ));
-        // 只看主机名：路径里带 deepseek 不算
-        assert!(!needs_schema_sanitize("https://gw.example.com/deepseek/v1"));
+        assert!(!needs_schema_sanitize("https://api.openai.com/v1", "gpt-5"));
+        assert!(!needs_schema_sanitize(
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "qwen-max"
+        ));
+        // 只看主机名 / 模型名：路径里带 deepseek 不算
+        assert!(!needs_schema_sanitize(
+            "https://gw.example.com/deepseek/v1",
+            "x"
+        ));
     }
 
     #[test]
-    fn 自带_key_三项没填全时不发请求() {
+    fn 本机地址允许空_key_并识别私有网段() {
+        assert!(is_local_base("http://host.docker.internal:11434/v1"));
+        assert!(is_local_base("http://localhost:8000/v1"));
+        assert!(is_local_base("http://127.0.0.1:1234/v1"));
+        assert!(is_local_base("http://192.168.1.9:8000/v1"));
+        assert!(is_local_base("http://10.0.0.2:8000/v1"));
+        assert!(is_local_base("http://172.20.0.3:8000/v1"));
+        assert!(!is_local_base("https://api.deepseek.com/v1"));
+        assert!(
+            !is_local_base("https://172.200.0.3/v1"),
+            "172.200 不是私有段"
+        );
+    }
+
+    #[test]
+    fn 自带_key_地址与模型必填_key_只在非本机时必填() {
         let r = check_own_key("", "", "", Duration::from_millis(1));
         assert!(!r.ok);
-        assert!(r.message.contains("三项都要填"));
+        assert!(r.message.contains("两项都要填"), "{}", r.message);
 
         let r = check_own_key(
             "api.deepseek.com/v1",
@@ -797,8 +1173,51 @@ mod tests {
             Duration::from_millis(1),
         );
         assert!(!r.ok);
-        assert!(r.message.contains("https://"), "{}", r.message);
+        assert!(r.message.contains("http://"), "{}", r.message);
         assert!(r.schema_sanitize, "deepseek 的判断不该受这个早退影响");
+
+        // 非本机、空 key：本地就拒绝，不发请求
+        let r = check_own_key(
+            "https://api.deepseek.com/v1",
+            "deepseek-chat",
+            "",
+            Duration::from_millis(1),
+        );
+        assert!(!r.ok);
+        assert!(r.message.contains("需要 API key"), "{}", r.message);
+        assert!(r.key_required);
+        assert!(r.connectivity.skipped, "本地拒绝时不该发请求");
+
+        // 本机、空 key：允许走到网络那一步（这里不发请求，只验证前置判断）
+        let r = check_own_key(
+            "http://host.docker.internal:11434/v1",
+            "qwen2.5",
+            "",
+            Duration::from_millis(1),
+        );
+        assert!(r.local);
+        assert!(!r.key_required);
+        assert!(!r.connectivity.skipped, "本机空 key 应该真的去试连通");
+    }
+
+    #[test]
+    fn 工具调用结果解析() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"choices":[{"message":{"tool_calls":[{"function":{"name":"hunter_setup_probe_quote"}}]}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(tool_call_names(&v), vec!["hunter_setup_probe_quote"]);
+
+        let old: serde_json::Value = serde_json::from_str(
+            r#"{"choices":[{"message":{"function_call":{"name":"hunter_setup_probe_quote"}}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(tool_call_names(&old), vec!["hunter_setup_probe_quote"]);
+
+        let none: serde_json::Value =
+            serde_json::from_str(r#"{"choices":[{"message":{"content":"600519 是 1500"}}]}"#)
+                .unwrap();
+        assert!(tool_call_names(&none).is_empty());
     }
 
     #[test]

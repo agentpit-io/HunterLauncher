@@ -834,7 +834,11 @@ mod tests {
 
     #[test]
     fn 上传正文与请求体兜底剥除空字节_不触发_postgres_22021() {
-        let secs = vec![sec("launcher-log", "启动器日志", "wsl\0 --status\0: 默认版本 2\0")];
+        let secs = vec![sec(
+            "launcher-log",
+            "启动器日志",
+            "wsl\0 --status\0: 默认版本 2\0",
+        )];
         let body = build_body(&secs, &["launcher-log".to_string()]);
         assert!(!body.contains('\0'), "build_body 不应残留 \\0：{body:?}");
         assert!(body.contains("wsl --status: 默认版本 2"));
@@ -856,7 +860,10 @@ mod tests {
         };
         let v = build_request(&c, &p);
         let serialized = v.to_string();
-        assert!(!serialized.contains("\\u0000"), "JSON 请求体绝不能含 \\u0000：{serialized}");
+        assert!(
+            !serialized.contains("\\u0000"),
+            "JSON 请求体绝不能含 \\u0000：{serialized}"
+        );
         assert_eq!(v["body"], "日志正文");
         assert_eq!(v["stage"], "install");
         assert_eq!(v["errorCode"], "E_DOCKER_MISSING");

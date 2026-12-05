@@ -186,6 +186,8 @@ pub struct InstallOptions {
     /// 固定用哪个源（`ghcr` / `tencent` / 自定义前缀）。None = 测速自动选
     pub registry: Option<String>,
     pub tag: String,
+    /// `--data-provider akshare|hunter|none`。None = 按有没有官方 key 自动选
+    pub data_provider: Option<String>,
 }
 
 impl Default for InstallOptions {
@@ -193,8 +195,83 @@ impl Default for InstallOptions {
         Self {
             registry: None,
             tag: config::BUNDLED_TAG.to_string(),
+            data_provider: None,
         }
     }
+}
+
+/// 从当前配置 / 内存里的 key 解析出要写进 `.env` 的模型四项。
+///
+/// v0.1.26 起这里**不再因为缺 hunter key 报错**：没有官方 key 时
+/// `hunter_key` 是空串，模型走用户自己的；官方额度模式下没有 key 则退化成
+/// 「网页里配」（不写 LLM_*），六个容器照样能起来。
+pub struct ResolvedModel {
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+    pub sanitize: bool,
+    /// true = 写进 `.env`；false = 留空交给网页
+    pub write_llm: bool,
+    pub agent_models: std::collections::BTreeMap<String, String>,
+}
+
+fn resolve_model(cfg: &config::LauncherConfig, hunter_key: &str, own_key: &str) -> ResolvedModel {
+    let mut out = ResolvedModel {
+        base_url: String::new(),
+        model: String::new(),
+        api_key: String::new(),
+        sanitize: false,
+        write_llm: false,
+        agent_models: std::collections::BTreeMap::new(),
+    };
+    match cfg.model.mode.as_str() {
+        "own" => {
+            out.base_url = cfg.model.base_url.clone();
+            out.model = cfg.model.model.clone();
+            out.sanitize = cfg.model.schema_sanitize;
+            out.agent_models = cfg.model.agent_models.clone();
+            if !cfg.model.web_manage {
+                // 内存里没有就从 `.env` 读回上一次写进去的那把；读不回来也照写，
+                // 检测 / 安装阶段会给出真实原因。本机模型本来就可以空 key。
+                out.api_key = if !own_key.is_empty() {
+                    own_key.to_string()
+                } else {
+                    config::parse_env_file(&paths::env_file())
+                        .get("LLM_API_KEY")
+                        .cloned()
+                        .unwrap_or_default()
+                };
+            }
+            out.write_llm = !cfg.model.web_manage;
+        }
+        "later" => {}
+        _ => {
+            out.base_url = gateway::LLM_BASE_URL.to_string();
+            out.model = gateway::DEFAULT_MODEL.to_string();
+            out.sanitize = false;
+            out.agent_models = cfg.model.agent_models.clone();
+            // 没有官方 key 时**不能**把空 key 写成官方网关配置 —— 那会锁住网页
+            // 且模型一定 401。退化成「网页里配」。
+            out.write_llm = !cfg.model.web_manage && !hunter_key.trim().is_empty();
+            if out.write_llm {
+                out.api_key = hunter_key.to_string();
+            } else {
+                out.base_url.clear();
+                out.model.clear();
+                out.agent_models.clear();
+            }
+        }
+    }
+    if !out.write_llm {
+        out.base_url.clear();
+        out.model.clear();
+        out.api_key.clear();
+        out.agent_models.clear();
+    }
+    if !out.api_key.is_empty() {
+        crate::redact::register_secret(&out.api_key);
+    }
+    out
 }
 
 /// 第 1–4 步：准备。返回定下来的镜像清单与每镜像大小。
@@ -353,40 +430,30 @@ pub fn prepare(
         *g = changes.clone();
     }
 
-    let hunter_key = state
-        .hunter_key()
-        .ok_or_else(|| AppError::new(Code::KeyInvalid, "还没有填 hunter key".to_string()))?;
+    // v0.1.26：官方 key 不再是必填。没有 key 时 `hunter_key` 是空串，
+    // 模型走用户自己的；数据源与走势预测由 `render_env` 自动降级。
+    let hunter_key = state.hunter_key().unwrap_or_default();
     let own_key = state
         .own_key
         .lock()
         .ok()
         .and_then(|g| g.clone())
         .unwrap_or_default();
-    let (llm_base, llm_model, llm_key, sanitize) = if cfg.model.mode == "own" {
-        (
-            cfg.model.base_url.clone(),
-            cfg.model.model.clone(),
-            own_key,
-            cfg.model.schema_sanitize,
-        )
-    } else {
-        (
-            gateway::LLM_BASE_URL.to_string(),
-            gateway::DEFAULT_MODEL.to_string(),
-            hunter_key.clone(),
-            false,
-        )
-    };
+    let m = resolve_model(&cfg, &hunter_key, &own_key);
     config::write_env(&config::EnvInput {
         tag: &opts.tag,
         registry_prefix: &cfg.hunter.registry_prefix,
         ports: &ports,
         hunter_key: &hunter_key,
         model_mode: &cfg.model.mode,
-        llm_base_url: &llm_base,
-        llm_model: &llm_model,
-        llm_api_key: &llm_key,
-        schema_sanitize: sanitize,
+        llm_base_url: &m.base_url,
+        llm_model: &m.model,
+        llm_api_key: &m.api_key,
+        schema_sanitize: m.sanitize,
+        write_llm: m.write_llm,
+        agent_models: m.agent_models,
+        data_provider: opts.data_provider.clone(),
+        forecast_provider: None,
     })?;
     config::write_override(&ports, &cfg.hunter.base_prefix)?;
     note(&format!(
@@ -803,46 +870,21 @@ pub fn rewrite_env_and_override(
     cfg: &LauncherConfig,
     tag: &str,
 ) -> AppResult<()> {
-    let hunter_key = state
-        .hunter_key()
-        .ok_or_else(|| AppError::new(Code::KeyInvalid, "内存里没有 key 了".to_string()))?;
+    // v0.1.26：没有官方 key 也照样重写（升级 / 换源必须能继续）。
+    let hunter_key = state.hunter_key().unwrap_or_default();
     let own_key = state
         .own_key
         .lock()
         .ok()
         .and_then(|g| g.clone())
         .unwrap_or_default();
-    let (llm_base, llm_model, llm_key, sanitize) = if cfg.model.mode == "own" {
-        // 自带 key 模式下内存里可能没有那把 key（重开了启动器），从现有的 .env 读回来。
-        // 读不回来就宁可报错也不把 hunter key 当成模型 key 写进去。
-        let k = if own_key.is_empty() {
-            config::parse_env_file(&paths::env_file())
-                .get("LLM_API_KEY")
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            own_key
-        };
-        if k.is_empty() || k == hunter_key {
-            return Err(AppError::new(
-                Code::KeyInvalid,
-                "当前是自带模型 key 模式，但读不回那把 key，没法重写 .env".to_string(),
-            ));
-        }
-        crate::redact::register_secret(&k);
-        (
-            cfg.model.base_url.clone(),
-            cfg.model.model.clone(),
-            k,
-            cfg.model.schema_sanitize,
-        )
-    } else {
-        (
-            gateway::LLM_BASE_URL.to_string(),
-            gateway::DEFAULT_MODEL.to_string(),
-            hunter_key.clone(),
-            false,
-        )
+    let m = resolve_model(cfg, &hunter_key, &own_key);
+    // 升级 / 换源不要顺手改掉用户显式选过的数据源与走势预测。
+    let old = config::parse_env_file(&paths::env_file());
+    let pick = |k: &str| {
+        old.get(k)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
     };
     config::write_env(&config::EnvInput {
         tag,
@@ -850,10 +892,14 @@ pub fn rewrite_env_and_override(
         ports: &cfg.hunter.ports,
         hunter_key: &hunter_key,
         model_mode: &cfg.model.mode,
-        llm_base_url: &llm_base,
-        llm_model: &llm_model,
-        llm_api_key: &llm_key,
-        schema_sanitize: sanitize,
+        llm_base_url: &m.base_url,
+        llm_model: &m.model,
+        llm_api_key: &m.api_key,
+        schema_sanitize: m.sanitize,
+        write_llm: m.write_llm,
+        agent_models: m.agent_models,
+        data_provider: pick("DATA_SOURCE_PROVIDER"),
+        forecast_provider: pick("FORECAST_PROVIDER"),
     })?;
     config::write_override(&cfg.hunter.ports, &cfg.hunter.base_prefix)
 }
@@ -1158,6 +1204,9 @@ pub struct RuntimeStatus {
     pub log: Vec<String>,
     /// api 的 `/api/health` 说这个实例到底有没有配上 key（M0 §3.1 的意外收获）
     pub api_key_configured: Option<bool>,
+    /// 这台机器上有没有官方 key（v0.1.26）。没有时额度卡显示「—」并说明
+    /// 「未使用官方额度」，工具 / 数据 / 走势预测标注「未启用（需官方 key）」。
+    pub hunter_key_present: bool,
     pub installed: bool,
     /// 从本机 api 读回来的那几项（数据源卡片靠它）。读不到就是 `reachable=false` + 原因
     pub upstream: crate::upstream::UpstreamFacts,
@@ -1225,21 +1274,25 @@ pub fn runtime_status(state: &AppState) -> RuntimeStatus {
     };
     let (data_source, data_source_sub) = crate::upstream::data_source_label(&up);
 
-    let quota = state.hunter_key().and_then(|k| cached_quota(&k));
+    let hunter_key = state.hunter_key();
+    let hunter_key_present = hunter_key.is_some();
+    let quota = hunter_key.as_deref().and_then(cached_quota);
     let latest_tag = latest_hunter_tag();
 
     let docker = cfg_docker_label();
-    let model_label = if cfg.model.mode == "own" {
-        format!(
+    let model_label = match cfg.model.mode.as_str() {
+        "own" => format!(
             "自带 · {}",
             if cfg.model.model.is_empty() {
                 "—".into()
             } else {
                 cfg.model.model.clone()
             }
-        )
-    } else {
-        format!("网关 · {}", gateway::DEFAULT_MODEL)
+        ),
+        "later" => "未配置（网页里设置）".to_string(),
+        // 「装完后允许在网页里更换模型」= 模型三项不在 .env 里，这里别假装是网关默认值
+        _ if cfg.model.web_manage => "由网页管理".to_string(),
+        _ => format!("网关 · {}", gateway::DEFAULT_MODEL),
     };
 
     let env = vec![
@@ -1322,6 +1375,7 @@ pub fn runtime_status(state: &AppState) -> RuntimeStatus {
         env,
         log,
         api_key_configured: api_ok,
+        hunter_key_present,
         installed: cfg.install.done,
         upstream: up,
         data_source,
@@ -1426,51 +1480,20 @@ fn cfg_docker_label() -> Option<String> {
 /// web / postgres / redis 不动：它们不读 `LLM_*`，白重启一遍只是让用户多等。
 pub fn apply_model_change(state: &AppState) -> AppResult<String> {
     let cfg = state.config();
-    let hunter_key = state
-        .hunter_key()
-        .ok_or_else(|| AppError::new(Code::KeyInvalid, "读不到 hunter key，没法重写 .env"))?;
+    // v0.1.26：没有官方 key 也能重写（网页管理模式 / 稍后配置）。
+    let hunter_key = state.hunter_key().unwrap_or_default();
     let own_key = state
         .own_key
         .lock()
         .ok()
         .and_then(|g| g.clone())
         .unwrap_or_default();
-
-    let (llm_base, llm_model, llm_key, sanitize) = if cfg.model.mode == "own" {
-        if own_key.is_empty() {
-            // 内存里没有自带 key（比如重开了启动器），从 .env 里读回上一次写进去的那把
-            let from_env = config::parse_env_file(&paths::env_file())
-                .get("LLM_API_KEY")
-                .cloned()
-                .unwrap_or_default();
-            if from_env.is_empty() || from_env == hunter_key {
-                return Err(AppError::new(
-                    Code::KeyInvalid,
-                    "切到自带 key 模式要先填一次你自己的 key（启动器不保存它的副本）",
-                ));
-            }
-            crate::redact::register_secret(&from_env);
-            (
-                cfg.model.base_url.clone(),
-                cfg.model.model.clone(),
-                from_env,
-                cfg.model.schema_sanitize,
-            )
-        } else {
-            (
-                cfg.model.base_url.clone(),
-                cfg.model.model.clone(),
-                own_key,
-                cfg.model.schema_sanitize,
-            )
-        }
-    } else {
-        (
-            gateway::LLM_BASE_URL.to_string(),
-            gateway::DEFAULT_MODEL.to_string(),
-            hunter_key.clone(),
-            false,
-        )
+    let m = resolve_model(&cfg, &hunter_key, &own_key);
+    let old = config::parse_env_file(&paths::env_file());
+    let pick = |k: &str| {
+        old.get(k)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
     };
 
     config::write_env(&config::EnvInput {
@@ -1479,16 +1502,25 @@ pub fn apply_model_change(state: &AppState) -> AppResult<String> {
         ports: &cfg.hunter.ports,
         hunter_key: &hunter_key,
         model_mode: &cfg.model.mode,
-        llm_base_url: &llm_base,
-        llm_model: &llm_model,
-        llm_api_key: &llm_key,
-        schema_sanitize: sanitize,
+        llm_base_url: &m.base_url,
+        llm_model: &m.model,
+        llm_api_key: &m.api_key,
+        schema_sanitize: m.sanitize,
+        write_llm: m.write_llm,
+        agent_models: m.agent_models,
+        data_provider: pick("DATA_SOURCE_PROVIDER"),
+        forecast_provider: pick("FORECAST_PROVIDER"),
     })?;
     linfo!(
-        "已按模型模式 {} 重写 .env（模型 {}，地址 {}）",
+        "已按模型模式 {} 重写 .env（模型 {}，地址 {}，网页管理={}）",
         cfg.model.mode,
-        llm_model,
-        crate::http::host_of(&llm_base)
+        if m.model.is_empty() { "—" } else { &m.model },
+        if m.base_url.is_empty() {
+            "—".to_string()
+        } else {
+            crate::http::host_of(&m.base_url)
+        },
+        if m.write_llm { "否" } else { "是" }
     );
 
     // 容器没在跑就只写配置，不去硬起 —— 用户可能就是想先改设置再启动
@@ -1511,8 +1543,9 @@ pub fn apply_model_change(state: &AppState) -> AppResult<String> {
         });
         if done {
             return Ok(format!(
-                "已重写 .env 并重建 api / {eng} / llm-shim，三个服务都已就绪（模型模式 {}，模型 {llm_model}）。",
-                cfg.model.mode
+                "已重写 .env 并重建 api / {eng} / llm-shim，三个服务都已就绪（模型模式 {}，模型 {}）。",
+                cfg.model.mode,
+                if m.model.is_empty() { "—" } else { &m.model }
             ));
         }
         if std::time::Instant::now() >= deadline {

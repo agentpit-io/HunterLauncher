@@ -1056,6 +1056,7 @@ impl Steps<'_> {
             //（国内源同步滞后时正好靠它退回 GHCR，`plan/国内镜像与下载源.md` 要求的行为）
             registry: None,
             tag: self.target.to_string(),
+            data_provider: None,
         };
         note("正在拉取新版本的镜像…");
         flow::pull(self.state, &prep, &opts, on_pull)?;

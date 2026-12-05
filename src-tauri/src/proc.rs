@@ -1151,9 +1151,8 @@ mod tests {
     /// 5. 普通 UTF-8 末尾偶发夹带 `\0` 时不会误判成 UTF-16LE，且 `\0` 被彻底剥除
     #[test]
     fn utf16le_的_wsl_输出要正确解码且绝不含空字节() {
-        let to_utf16le = |s: &str| -> Vec<u8> {
-            s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
-        };
+        let to_utf16le =
+            |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect() };
 
         // ① 不带 BOM 的中英混排 wsl --status
         let cn = "默认分发: Ubuntu\r\n默认版本: 2";
