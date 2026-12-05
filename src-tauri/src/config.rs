@@ -26,17 +26,17 @@ use crate::registry::Candidate;
 /// 它只是**兜底**：全新安装时先问 GitHub 最新正式版（见 `flow::install_tag`），
 /// 问不到才用它。所以这里落后一两个版本不会让新用户装到旧版，但发 Hunter 新版时
 /// 顺手跟上，能让离线 / GitHub 不通的用户也装到新版。
-/// v3.5.0 包含 20 个 MCP 服务（12 既有 + 8 券商专属）与 22 个金融 SKILL。
-pub const BUNDLED_TAG: &str = "3.5.0";
+/// v3.5.5 包含 20 个 MCP 服务（12 既有 + 8 券商专属）与 26 个金融 SKILL。
+pub const BUNDLED_TAG: &str = "3.5.5";
 const BUNDLED_COMPOSE: &str =
-    include_str!("../../templates/docker-compose.hunter-community-3.5.0.yml");
+    include_str!("../../templates/docker-compose.hunter-community-3.5.5.yml");
 /// 内置副本的 sha256。下载回来的内容与它不一致时说明链路上有人动过手脚，宁可用内置的。
 pub const BUNDLED_COMPOSE_SHA256: &str =
-    "e8c8e3386afb0ec0d9c0131c546b9e7bd758b013693376a112aaa876997fe43f";
+    "2f5f6d6ba96676a0f7798537d54cb62a37cba99ee7b35baafc4e56aa33b9696b";
 
-/// v3.5.0 内置支持的 20 个 MCP 服务与 22 个金融 SKILL 自检清单。
+/// v3.5.5 内置支持的 20 个 MCP 服务与 26 个金融 SKILL 自检清单。
 pub const EXPECTED_MCP_COUNT_V35: usize = 20;
-pub const EXPECTED_SKILL_COUNT_V35: usize = 22;
+pub const EXPECTED_SKILL_COUNT_V35: usize = 26;
 pub const EXPECTED_BROKER_MCPS_V35: [&str; 8] = [
     "broker_security",
     "broker_market",
@@ -2949,7 +2949,7 @@ mod tests {
         let v35_yml = bundled_compose();
         assert_eq!(engine_service_of_text(&v35_yml), "opencode");
         assert!(is_atomcode_compose_text(&v35_yml));
-        validate_compose(&v35_yml).expect("v3.5.0 双兼容编排必须通过校验");
+        validate_compose(&v35_yml).expect("v3.5.5 双兼容编排必须通过校验");
 
         let v30_yml = include_str!("../../templates/docker-compose.hunter-community-3.0.0.yml");
         assert_eq!(engine_service_of_text(v30_yml), "daemon");
@@ -2961,7 +2961,7 @@ mod tests {
         assert!(!is_atomcode_compose_text(v1_yml));
         validate_compose(v1_yml).expect("旧版 opencode 编排同样必须通过校验");
 
-        // 模拟从旧版 opencode 切换到新版 v3.0.0 daemon 及 v3.5.0 双兼容 opencode
+        // 模拟从旧版 opencode 切换到新版 v3.0.0 daemon 及 v3.5.5 双兼容 opencode
         let _h = paths::test_home("engine-upgrade-sim");
         write_compose(v1_yml).expect("写入旧版 compose");
         assert_eq!(engine_service_of(&paths::compose_file()), "opencode");
@@ -2984,16 +2984,16 @@ mod tests {
         assert!(ov_v30.contains("  daemon:\n"));
         assert!(!ov_v30.contains("  opencode:\n"));
 
-        // 升级写入 v3.5.0 双兼容 compose 后服务名为 opencode 但映射 AtomCode 13456 端口与 HCA_LLM_*
-        write_compose(&v35_yml).expect("写入 v3.5.0 compose");
+        // 升级写入 v3.5.5 双兼容 compose 后服务名为 opencode 但映射 AtomCode 13456 端口与 HCA_LLM_*
+        write_compose(&v35_yml).expect("写入 v3.5.5 compose");
         assert_eq!(engine_service_of(&paths::compose_file()), "opencode");
         let ov_v35 = render_override(&Ports::default(), "docker.io/library", WebBind::Local);
         assert!(ov_v35.contains("  opencode:\n"));
         assert!(ov_v35.contains("127.0.0.1:3921:13456"));
         assert!(ov_v35.contains("HCA_LLM_BASE_URL:"));
-        assert_eq!(BUNDLED_TAG, "3.5.0");
+        assert_eq!(BUNDLED_TAG, "3.5.5");
         assert_eq!(EXPECTED_MCP_COUNT_V35, 20);
-        assert_eq!(EXPECTED_SKILL_COUNT_V35, 22);
+        assert_eq!(EXPECTED_SKILL_COUNT_V35, 26);
         assert_eq!(EXPECTED_BROKER_MCPS_V35.len(), 8);
     }
 
