@@ -62,6 +62,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         llm_model: gateway::DEFAULT_MODEL,
         llm_api_key: "",
         schema_sanitize: false,
+        write_llm: true,
+        agent_models: Default::default(),
+        data_provider: None,
+        forecast_provider: None,
     };
     config::write_env(&input)?;
     println!("③ {} 已写（权限 600）", paths::env_file().display());
