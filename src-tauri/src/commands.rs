@@ -897,7 +897,7 @@ pub async fn runtime_status(app: tauri::AppHandle) -> Result<RuntimeStatus> {
 }
 
 #[tauri::command]
-pub async fn stack_action(action: String) -> Result<String> {
+pub async fn stack_action(app: tauri::AppHandle, action: String) -> Result<String> {
     blocking(move || {
         let r = match action.as_str() {
             "stop" => compose::stop().map(|_| "已停止".to_string()),
@@ -911,6 +911,38 @@ pub async fn stack_action(action: String) -> Result<String> {
             )),
         }?;
         crate::linfo!("栈操作 {action}：{r}");
+
+        // v0.1.30：从「已停止」点启动 / 整栈重启之后，等 api 与对话引擎真正
+        // 就绪，再补一次模型同步（只在网页还没配置时写，不覆盖网页里的设置）。
+        //
+        // 为什么不在 `compose::up()` 刚返回时就同步：那时容器可能还在 healthy
+        // 之前，读不到 `/api/setup/status` 会误判成「接口走不通」而白白降级写
+        // `.env`。这里等到三个关键服务就绪再交给 `startup_check`，它自己还会
+        // 再判一次 `install.done` / `web_manage` / 是否已在运行。
+        if action == "start" || action == "restart" {
+            let h = app.clone();
+            std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + compose::START_TIMEOUT;
+                loop {
+                    let list = compose::ps().unwrap_or_default();
+                    let eng = config::current_engine_service();
+                    let ready = ["api", eng, "llm-shim"].iter().all(|name| {
+                        list.iter()
+                            .any(|s| s.service == *name && compose::service_ready(s))
+                    });
+                    if ready {
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        crate::linfo!("启动后模型同步：服务还没全部就绪，这次跳过");
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+                let st = h.state::<flow::AppState>();
+                crate::modelsync::startup_check(&st);
+            });
+        }
         Ok(r)
     })
     .await
