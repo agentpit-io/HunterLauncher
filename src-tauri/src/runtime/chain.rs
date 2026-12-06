@@ -705,7 +705,7 @@ mod tests {
             );
             assert!(
                 text.contains(&crate::assist::probe::human_bytes(f.missing_bytes)),
-                "计划文案里的体积要和清单一致：{text}"
+                "计划文案里的下载量要和清单一致：{text}"
             );
         }
         // 绝对化措辞不许再出现
