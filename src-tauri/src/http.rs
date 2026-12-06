@@ -364,6 +364,26 @@ pub fn post_json(
     })
 }
 
+/// `PUT` + JSON 正文。上游的 `PUT /api/setup/llm` 用它保存网页里的模型配置。
+///
+/// 为什么单独写一个而不是把 [`post_json`] 加个 method 参数：调用点只有两处，
+/// 一个显式的名字比多一个布尔/枚举参数更容易看懂。底层走的仍是同一条
+/// 「先直连、失败再沿用系统代理」的路（I8）。
+pub fn put_json(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &serde_json::Value,
+    timeout: Duration,
+) -> AppResult<Resp> {
+    try_direct_then_proxy(url, timeout, |a| {
+        let mut req = a.put(url);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        finish(req.send_json(body), url)
+    })
+}
+
 fn finish(r: Result<http::Response<ureq::Body>, ureq::Error>, url: &str) -> AppResult<Resp> {
     let mut resp =
         r.map_err(|e| AppError::new(Code::Unknown, format!("请求 {} 失败：{e}", host_of(url))))?;

@@ -54,6 +54,7 @@ pub mod http;
 pub mod hwcheck;
 pub mod log;
 pub mod logship;
+pub mod modelsync;
 pub mod monitor;
 pub mod netproxy;
 pub mod offline;
@@ -184,6 +185,7 @@ pub fn run() {
             commands::set_autostart,
             commands::switch_model,
             commands::clear_model_env,
+            commands::sync_model_to_web,
             commands::diagnostics_sections,
             commands::export_diagnostics,
             commands::feedback_issue_url,
@@ -467,6 +469,34 @@ pub fn run() {
                         "开机自查容器：已经用两份 compose 文件把本项目拉回运行（不需要你点任何按钮）"
                     ),
                     Err(e) => lwarn!("开机自查容器：没能自动拉起 —— {}", e.msg),
+                }
+            });
+
+            // **网页里的模型配置要跟启动器选的对得上**（v0.1.30）。
+            //
+            // 2026-12-06 用户反馈：选了第三方模型、部署成功，网页却一直把人弹回
+            // 首启向导。新装机器在 `flow::start` 里已经同步过一次；这里补的是
+            // 「启动器重启 / 容器被自动拉起」这一档 —— 只在网页**还没配置**时写，
+            // 网页里已经有别的模型就保持原样（用户后来自己改的，不该被覆盖）。
+            //
+            // 等一小会儿再查：开机那一刻容器可能正在被上面那条自愈逻辑拉起来。
+            std::thread::spawn({
+                let h = handle.clone();
+                move || {
+                    for _ in 0..6 {
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                        let st = h.state::<flow::AppState>();
+                        let cfg = st.config();
+                        if !cfg.install.done || cfg.model.mode == "later" {
+                            return;
+                        }
+                        if !crate::compose::is_up() {
+                            continue;
+                        }
+                        crate::modelsync::startup_check(&st);
+                        return;
+                    }
+                    linfo!("开机自查模型同步：等了 30 秒容器还没起来，这次跳过");
                 }
             });
 

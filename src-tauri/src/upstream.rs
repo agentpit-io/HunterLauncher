@@ -42,6 +42,15 @@ pub struct UpstreamFacts {
     pub llm_source: Option<String>,
     /// 当前生效的模型别名
     pub llm_model: Option<String>,
+    /// 上游认为「配置好了没有」：地址、key、模型三项都非空。
+    ///
+    /// v0.1.30 运行面板的「当前模型」卡片要靠它区分「网页里真的能用」
+    /// 与「启动器配置里有、但还没写进网页」。
+    pub llm_configured: Option<bool>,
+    /// 当前生效的模型地址（**从 `/api/setup/status` 只挑这一个字段**）
+    pub llm_base_url: Option<String>,
+    /// 三项是不是被环境变量锁住（为真时网页里改不了）
+    pub llm_env_locked: Option<bool>,
     /// 走不走内置额度（走 = 数据源是 Hunter 网关）
     pub builtin_quota: Option<bool>,
     /// 平台 key（数据供给）配好了没有
@@ -122,6 +131,13 @@ pub fn fetch(api_port: u16, timeout: Duration) -> UpstreamFacts {
                     .and_then(|x| x.as_str())
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
+                f.llm_configured = v.pointer("/llm/configured").and_then(|x| x.as_bool());
+                f.llm_base_url = v
+                    .pointer("/llm/base_url")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                f.llm_env_locked = v.pointer("/llm/env_locked").and_then(|x| x.as_bool());
                 f.builtin_quota = v.pointer("/llm/builtin").and_then(|x| x.as_bool());
                 f.data_supply_configured = v
                     .pointer("/data_supply/configured")
@@ -145,6 +161,14 @@ pub fn data_source_label(f: &UpstreamFacts) -> (Option<String>, String) {
         return (
             None,
             f.reason.clone().unwrap_or_else(|| "api 连不上".into()),
+        );
+    }
+    // 没有官方 key / 平台数据供给时，只中性写事实：行情走免费的 akshare，
+    // 工具调用没启用。**不在这张卡上推销 key、也不标红**（v0.1.30 用户要求）。
+    if f.data_supply_configured == Some(false) {
+        return (
+            Some("akshare（免费来源）".to_string()),
+            "工具：未启用 · 自有数据源个数需登录后才能读".to_string(),
         );
     }
     let main = match (f.builtin_quota, f.llm_source.as_deref()) {
@@ -214,6 +238,22 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(data_source_label(&none).0.as_deref(), Some("尚未配置"));
+    }
+
+    #[test]
+    fn 没有平台数据供给时只说_akshare_与工具未启用() {
+        let f = UpstreamFacts {
+            reachable: true,
+            builtin_quota: Some(false),
+            llm_source: Some("db".into()),
+            data_supply_configured: Some(false),
+            ..Default::default()
+        };
+        let (main, sub) = data_source_label(&f);
+        assert_eq!(main.as_deref(), Some("akshare（免费来源）"));
+        assert!(sub.contains("工具：未启用"), "{sub}");
+        // 不推销官方 key
+        assert!(!sub.contains("申请"), "{sub}");
     }
 
     #[test]

@@ -1096,6 +1096,13 @@ impl Steps<'_> {
             "{} 个服务全部就绪",
             list.iter().filter(|s| compose::service_ready(s)).count()
         ));
+        // v0.1.30：升级到新版本之后，把模型重新对一遍网页配置。
+        // 自动模式只在网页还没配置时补写，网页里已有的模型不覆盖。
+        match crate::modelsync::sync(self.state, crate::modelsync::SyncMode::Auto) {
+            Ok(r) if !r.message.is_empty() => note(&r.message),
+            Ok(_) => {}
+            Err(e) => note(&format!("模型同步没做成（不影响升级）：{}", e.msg)),
+        }
         Ok(())
     }
 }

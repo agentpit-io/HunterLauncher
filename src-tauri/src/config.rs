@@ -290,6 +290,16 @@ pub struct ModelSection {
     /// P1 · 按用途指定模型：变量名 → 模型名。空表 = 全部跟随主模型。
     #[serde(default)]
     pub agent_models: BTreeMap<String, String>,
+    /// **写网页配置失败、已经退回 `.env` 管理**（v0.1.30）。
+    ///
+    /// `web_manage = true` 的本意是「模型写进网页的数据库，`.env` 留空」。
+    /// 但上游的环境变量锁、初始化口令、或本机小模型过不了工具调用检测时，
+    /// 数据库这条路走不通；那时必须把模型写回 `.env`，否则网页会「来回弹」打不开。
+    ///
+    /// 为真时 [`crate::flow`] 的模型解析按「写 `.env`」处理，即使 `web_manage`
+    /// 仍然是 `true`。下次把配置成功写进网页数据库之后会自动清回 `false`。
+    #[serde(default)]
+    pub web_env_fallback: bool,
 }
 
 impl Default for ModelSection {
@@ -302,6 +312,7 @@ impl Default for ModelSection {
             preset_id: String::new(),
             web_manage: true,
             agent_models: BTreeMap::new(),
+            web_env_fallback: false,
         }
     }
 }
@@ -323,6 +334,112 @@ pub const AGENT_MODEL_KEYS: [&str; 10] = [
     "AGENT_SUB_RESEARCH_MODEL",
     "SIGNAL_ANALYSIS_MODEL",
 ];
+
+/// 本机模型（Ollama / vLLM / LM Studio）不需要 key，但上游把「key 非空」当成
+/// 「配置好了」的硬条件：`configured = bool(base_url and api_key and model)`。
+///
+/// 所以写 `.env` / 调 `/api/setup/*` 时给它一个**明确的非密钥占位值**。
+/// 这几个运行时不校验 Authorization，看到什么都会放行。**不要**把它登记成
+/// secret（`redact::register_secret`），否则日志里会出现一串莫名其妙的打码，
+/// 用户会以为自己的 key 泄漏了。
+pub const LOCAL_MODEL_KEY_PLACEHOLDER: &str = "local-model";
+
+/// 这个值是不是本机模型的占位 key。
+pub fn is_placeholder_model_key(key: &str) -> bool {
+    key.trim() == LOCAL_MODEL_KEY_PLACEHOLDER
+}
+
+/// 从**容器视角**改写模型地址：容器里的 `localhost` 是容器自己，不是宿主机。
+///
+/// 只改 host 恰好是回环 / 未指定地址的 URL，端口、路径、查询串原样保留：
+/// `http://localhost:11434/v1` → `http://host.docker.internal:11434/v1`。
+///
+/// **只用于两处**：写 `.env`，以及调 `/api/setup/*`（探测在 api 容器里执行）。
+/// 启动器自己在宿主机做的连通性检测仍然用用户填的原始地址 —— 宿主机上
+/// `host.docker.internal` 不一定能解析。
+pub fn container_view_url(url: &str) -> String {
+    let s = url.trim();
+    let Some((scheme, rest)) = s.split_once("://") else {
+        return s.to_string();
+    };
+    let (authority, tail) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((u, h)) => (Some(u), h),
+        None => (None, authority),
+    };
+    // IPv6 写成 `[::1]:11434`，方括号里的冒号不是端口分隔符。
+    let (host, port_suffix) = if let Some(stripped) = hostport.strip_prefix('[') {
+        match stripped.find(']') {
+            Some(i) => (&stripped[..i], &stripped[i + 1..]),
+            None => (hostport, ""),
+        }
+    } else if let Some((h, p)) = hostport.rsplit_once(':') {
+        if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) {
+            (h, &hostport[h.len()..])
+        } else {
+            (hostport, "")
+        }
+    } else {
+        (hostport, "")
+    };
+    let host_l = host.to_ascii_lowercase();
+    if !matches!(
+        host_l.as_str(),
+        "localhost" | "127.0.0.1" | "0.0.0.0" | "::1"
+    ) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 16);
+    out.push_str(scheme);
+    out.push_str("://");
+    if let Some(u) = userinfo {
+        out.push_str(u);
+        out.push('@');
+    }
+    out.push_str("host.docker.internal");
+    out.push_str(port_suffix);
+    out.push_str(tail);
+    out
+}
+
+/// 这个模型地址是不是「跑在自己这台电脑上」（Ollama / vLLM / LM Studio 的常见形态）。
+///
+/// 判据只看主机名，不看能不能连通：`host.docker.internal` 也算 —— 那正是
+/// [`container_view_url`] 改出来的容器视角地址。局域网里另一台机器上的 Ollama
+/// （`192.168.x.x`）同样不需要 key，所以私网地址也算本机模型。
+pub fn is_local_model_base(url: &str) -> bool {
+    let s = url.trim();
+    let rest = s.split_once("://").map(|(_, r)| r).unwrap_or(s);
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let hostport = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host = if let Some(stripped) = hostport.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or(stripped)
+    } else {
+        hostport.split(':').next().unwrap_or(hostport)
+    };
+    let host = host.to_ascii_lowercase();
+    if matches!(
+        host.as_str(),
+        "localhost" | "127.0.0.1" | "0.0.0.0" | "::1" | "host.docker.internal"
+    ) {
+        return true;
+    }
+    // 私网 IPv4 / IPv6 链路本地：同一台机器或同一个家里/办公室的模型服务
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => v6.is_loopback(),
+        };
+    }
+    // `.local` 是 mDNS 的机器名，也当本机 / 局域网
+    host.ends_with(".local")
+}
 
 /// `.env` 里的大模型三项是不是非空 —— 也就是「网页里改不了」的现状。
 ///
@@ -1506,7 +1623,9 @@ pub fn render_env(input: &EnvInput, sticky: &StickySecrets) -> AppResult<String>
         None => crate::secretgen::random_token(18)?,
     };
     crate::redact::register_secret(input.hunter_key);
-    if !input.llm_api_key.is_empty() {
+    // 本机模型的占位 key 不是密钥：登记进去只会在日志里制造一串假打码，
+    // 用户看到 `local-****` 反而会以为自己的配置泄漏了。
+    if !input.llm_api_key.is_empty() && !is_placeholder_model_key(input.llm_api_key) {
         crate::redact::register_secret(input.llm_api_key);
     }
 
@@ -1900,6 +2019,7 @@ pub fn render_override_for_engine(
          #       2) 落实端口冲突改写后的值\n\
          #       3) 用国内镜像源时改写 postgres / redis 的镜像地址\n\
          #       4) 六个服务一律 restart: unless-stopped —— 电脑或运行环境重启后容器自己回来\n\
+         #       5) api / llm-shim 认识 host.docker.internal —— 本机模型（Ollama 等）跑在宿主机上\n\
          #\n\
          # `!override` 标签是必须的：compose 默认对 ports 做**追加**合并，不加这个标签会变成\n\
          # 「既监听 0.0.0.0 又监听 127.0.0.1」，红线 4 就白写了（M0 §3.4 已实测验证）。\n\
@@ -1928,8 +2048,10 @@ pub fn render_override_for_engine(
             ));
         }
     }
+    // v0.1.30：api 里的模型探测要访问**宿主机**上的 Ollama / vLLM / LM Studio。
+    // Linux 与内置 Lima 运行时里 `host.docker.internal` 不会自动存在，必须显式声明。
     s.push_str(&format!(
-        "  api:\n    restart: {RESTART_POLICY}\n    ports: !override [\"127.0.0.1:{}:8000\"]\n",
+        "  api:\n    restart: {RESTART_POLICY}\n    ports: !override [\"127.0.0.1:{}:8000\"]\n    extra_hosts:\n      - \"host.docker.internal:host-gateway\"\n",
         ports.api
     ));
     let is_atomcode_opencode = engine == "opencode"
@@ -1956,8 +2078,11 @@ pub fn render_override_for_engine(
             ports.opencode
         ));
     }
-    // llm-shim 不发布端口，所以它在这份文件里只为了重启策略而存在（I12 · R3+）
-    s.push_str(&format!("  llm-shim:\n    restart: {RESTART_POLICY}\n"));
+    // llm-shim 不发布端口，所以它在这份文件里只为了重启策略而存在（I12 · R3+）。
+    // v0.1.30：它也要转发到宿主机上的本机模型，`extra_hosts` 与 api 同理。
+    s.push_str(&format!(
+        "  llm-shim:\n    restart: {RESTART_POLICY}\n    extra_hosts:\n      - \"host.docker.internal:host-gateway\"\n"
+    ));
 
     let pg_image = if base_prefix == "docker.io/library" {
         "postgres:16-alpine".to_string()
@@ -3291,5 +3416,75 @@ mod tests {
             "登记表被弄脏了，打码结果成了：{r}"
         );
         assert!(!r.contains("q6sK"), "{r}");
+    }
+
+    /// 容器视角的地址改写：只动回环 / 未指定地址，其余一个字符都不改。
+    #[test]
+    fn 本机地址改成容器能访问的宿主机名() {
+        for (src, want) in [
+            (
+                "http://localhost:11434/v1",
+                "http://host.docker.internal:11434/v1",
+            ),
+            (
+                "http://127.0.0.1:8000/v1/",
+                "http://host.docker.internal:8000/v1/",
+            ),
+            (
+                "https://0.0.0.0:1234/v1?x=1",
+                "https://host.docker.internal:1234/v1?x=1",
+            ),
+            (
+                "http://[::1]:11434/v1",
+                "http://host.docker.internal:11434/v1",
+            ),
+            // 没有端口
+            ("http://localhost/v1", "http://host.docker.internal/v1"),
+            // 已经是对的名字 / 外网地址：原样
+            (
+                "http://host.docker.internal:11434/v1",
+                "http://host.docker.internal:11434/v1",
+            ),
+            ("https://api.deepseek.com/v1", "https://api.deepseek.com/v1"),
+            // 主机名里碰巧有 localhost 不算
+            (
+                "http://localhost.example.com:8080/v1",
+                "http://localhost.example.com:8080/v1",
+            ),
+            // 没有 scheme：不猜，原样返回
+            ("localhost:11434/v1", "localhost:11434/v1"),
+        ] {
+            assert_eq!(container_view_url(src), want, "改写 {src} 的结果不对");
+        }
+    }
+
+    #[test]
+    fn 认得出本机模型地址() {
+        for url in [
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:8000/v1",
+            "http://host.docker.internal:11434/v1",
+            "http://192.168.1.20:11434/v1",
+            "http://[::1]:11434/v1",
+            "http://my-mac.local:11434/v1",
+        ] {
+            assert!(is_local_model_base(url), "{url} 应当算本机模型");
+        }
+        for url in [
+            "https://api.deepseek.com/v1",
+            "https://api.openai.com/v1",
+            "https://hunter.agentpit.io/api/saas/llm/v1",
+        ] {
+            assert!(!is_local_model_base(url), "{url} 不该算本机模型");
+        }
+    }
+
+    /// 占位 key 与真实 key 必须分得开：占位值不进脱敏登记表。
+    #[test]
+    fn 本机模型占位_key_不算密钥() {
+        assert!(is_placeholder_model_key("local-model"));
+        assert!(is_placeholder_model_key(" local-model "));
+        assert!(!is_placeholder_model_key("sk-1234567890"));
+        assert!(!is_placeholder_model_key(""));
     }
 }

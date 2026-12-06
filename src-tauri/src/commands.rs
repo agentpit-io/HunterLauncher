@@ -588,6 +588,8 @@ fn save_own_choice(
     cfg.model.schema_sanitize = choice.sanitize.unwrap_or(sanitize);
     cfg.model.preset_id = choice.preset_id.clone();
     cfg.model.web_manage = choice.web_manage;
+    // 用户重新选过模型 = 从头再来一次；不能把上一次的「降级写 .env」状态带进来。
+    cfg.model.web_env_fallback = false;
     cfg.model.agent_models = choice.agent_models.clone();
     if !key.is_empty() {
         st.set_own_key(key);
@@ -680,6 +682,7 @@ pub async fn set_model(app: tauri::AppHandle, choice: ModelChoice) -> Result<gat
                 cfg.model.preset_id.clear();
                 cfg.model.agent_models.clear();
                 cfg.model.web_manage = true;
+                cfg.model.web_env_fallback = false;
                 cfg.save()?;
                 st.set_config(cfg);
                 Ok(gateway::OwnKeyCheck::without_probe(
@@ -704,6 +707,7 @@ pub async fn set_model(app: tauri::AppHandle, choice: ModelChoice) -> Result<gat
                 cfg.model.schema_sanitize = false;
                 cfg.model.preset_id = "hunter-builtin".into();
                 cfg.model.web_manage = choice.web_manage;
+                cfg.model.web_env_fallback = false;
                 cfg.model.agent_models = choice.agent_models.clone();
                 cfg.save()?;
                 st.set_config(cfg);
@@ -1734,6 +1738,7 @@ pub async fn switch_model(app: tauri::AppHandle, choice: ModelChoice) -> Result<
                 cfg.model.preset_id.clear();
                 cfg.model.agent_models.clear();
                 cfg.model.web_manage = true;
+                cfg.model.web_env_fallback = false;
             }
             _ => {
                 if st.hunter_key().is_none() {
@@ -1748,14 +1753,44 @@ pub async fn switch_model(app: tauri::AppHandle, choice: ModelChoice) -> Result<
                 cfg.model.schema_sanitize = false;
                 cfg.model.preset_id = "hunter-builtin".into();
                 cfg.model.web_manage = choice.web_manage;
+                cfg.model.web_env_fallback = false;
                 cfg.model.agent_models = choice.agent_models.clone();
             }
         }
         cfg.save()?;
         st.set_config(cfg);
         let msg = flow::apply_model_change(&st)?;
-        crate::linfo!("模型模式切换完成：{msg}");
-        Ok(msg)
+        // v0.1.30：网页管理模式下，切换完还要把新模型写进网页数据库。
+        // 写不进去时 `sync` 会自动降级回 `.env`，并在返回值里说清楚走了哪条路。
+        let synced = if st.config().model.web_manage {
+            match crate::modelsync::sync(&st, crate::modelsync::SyncMode::Force) {
+                Ok(r) if !r.message.is_empty() => format!("；{}", r.message),
+                Ok(_) => String::new(),
+                Err(e) => format!("；把模型写进网页没成：{}", e.msg),
+            }
+        } else {
+            String::new()
+        };
+        crate::linfo!("模型模式切换完成：{msg}{synced}");
+        Ok(format!("{msg}{synced}"))
+    })
+    .await
+}
+
+/// **把当前模型写进网页**（v0.1.30 的修复入口）。
+///
+/// 设置页随时可点：幂等 —— 网页里已经是同一个模型就直接返回，不测试、不重建。
+/// 用户后来在网页里换过模型时，这个按钮**会覆盖**（这是用户明确点的「写入」，
+/// 和启动器开机自查时「不覆盖网页里的设置」是两回事）。
+#[tauri::command]
+pub async fn sync_model_to_web(app: tauri::AppHandle) -> Result<crate::modelsync::SyncOutcome> {
+    blocking(move || {
+        let st = state(&app);
+        let r = crate::modelsync::sync(&st, crate::modelsync::SyncMode::Force)?;
+        if !r.message.is_empty() {
+            crate::linfo!("手动同步模型到网页：{}", r.message);
+        }
+        Ok(r)
     })
     .await
 }
@@ -1770,13 +1805,41 @@ pub async fn clear_model_env(app: tauri::AppHandle) -> Result<String> {
     blocking(move || {
         let st = state(&app);
         let mut cfg = st.config();
+        // 先把 `.env` 里那把云模型 key 接回内存，再清空环境变量。
+        // 否则「改为网页管理」会把唯一一份 key 清掉，紧接着写网页时无 key 可用。
+        if cfg.model.mode == "own" {
+            let has_memory_key = st
+                .own_key
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().cloned())
+                .map(|k| !k.trim().is_empty())
+                .unwrap_or(false);
+            if !has_memory_key {
+                if let Some(k) = config::parse_env_file(&crate::paths::env_file())
+                    .get("LLM_API_KEY")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty() && !config::is_placeholder_model_key(s))
+                {
+                    st.set_own_key(&k);
+                }
+            }
+        }
         cfg.model.web_manage = true;
+        cfg.model.web_env_fallback = false;
         cfg.model.agent_models.clear();
         cfg.save()?;
         st.set_config(cfg);
         let msg = flow::apply_model_change(&st)?;
-        crate::linfo!("已改为网页管理模型：{msg}");
-        Ok(msg)
+        // 清空 `.env` 只是把门打开；用户当前选的模型还得写进网页数据库，
+        // 否则网页会停在「没配置」的首启向导上。
+        let synced = match crate::modelsync::sync(&st, crate::modelsync::SyncMode::Force) {
+            Ok(r) if !r.message.is_empty() => format!("；{}", r.message),
+            Ok(_) => String::new(),
+            Err(e) => format!("；把模型写进网页没成：{}", e.msg),
+        };
+        crate::linfo!("已改为网页管理模型：{msg}{synced}");
+        Ok(format!("{msg}{synced}"))
     })
     .await
 }

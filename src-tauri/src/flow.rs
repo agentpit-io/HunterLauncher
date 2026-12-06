@@ -258,7 +258,17 @@ pub struct ResolvedModel {
     pub agent_models: std::collections::BTreeMap<String, String>,
 }
 
-fn resolve_model(cfg: &config::LauncherConfig, hunter_key: &str, own_key: &str) -> ResolvedModel {
+/// 把当前模型配置解析成「要不要写 `.env`、写成什么」。
+///
+/// `force_write`（v0.1.30）：数据库那条路走不通、降级回 `.env` 时由调用方传
+/// `true`，即使 `web_manage = true` 也照写。平时三个调用点都传 `false`，
+/// 由 [`config::ModelSection::web_env_fallback`] 记住「这一轮已经降级过」。
+pub(crate) fn resolve_model(
+    cfg: &config::LauncherConfig,
+    hunter_key: &str,
+    own_key: &str,
+    force_write: bool,
+) -> ResolvedModel {
     let mut out = ResolvedModel {
         base_url: String::new(),
         model: String::new(),
@@ -267,13 +277,16 @@ fn resolve_model(cfg: &config::LauncherConfig, hunter_key: &str, own_key: &str) 
         write_llm: false,
         agent_models: std::collections::BTreeMap::new(),
     };
+    // 「网页管理」只决定默认值；一旦降级过（`web_env_fallback`），就按写 `.env` 处理，
+    // 否则下一次启动会把好不容易写进去的模型又清空，网页继续来回弹。
+    let write_env = force_write || !cfg.model.web_manage || cfg.model.web_env_fallback;
     match cfg.model.mode.as_str() {
         "own" => {
             out.base_url = cfg.model.base_url.clone();
             out.model = cfg.model.model.clone();
             out.sanitize = cfg.model.schema_sanitize;
             out.agent_models = cfg.model.agent_models.clone();
-            if !cfg.model.web_manage {
+            if write_env {
                 // 内存里没有就从 `.env` 读回上一次写进去的那把；读不回来也照写，
                 // 检测 / 安装阶段会给出真实原因。本机模型本来就可以空 key。
                 out.api_key = if !own_key.is_empty() {
@@ -284,8 +297,13 @@ fn resolve_model(cfg: &config::LauncherConfig, hunter_key: &str, own_key: &str) 
                         .cloned()
                         .unwrap_or_default()
                 };
+                // 本机模型（Ollama / vLLM / LM Studio）不看 key，但上游把
+                // 「key 非空」当成 configured 的硬条件。空 key 时给一个明确占位值。
+                if out.api_key.trim().is_empty() {
+                    out.api_key = config::LOCAL_MODEL_KEY_PLACEHOLDER.to_string();
+                }
             }
-            out.write_llm = !cfg.model.web_manage;
+            out.write_llm = write_env;
         }
         "later" => {}
         _ => {
@@ -295,7 +313,7 @@ fn resolve_model(cfg: &config::LauncherConfig, hunter_key: &str, own_key: &str) 
             out.agent_models = cfg.model.agent_models.clone();
             // 没有官方 key 时**不能**把空 key 写成官方网关配置 —— 那会锁住网页
             // 且模型一定 401。退化成「网页里配」。
-            out.write_llm = !cfg.model.web_manage && !hunter_key.trim().is_empty();
+            out.write_llm = write_env && !hunter_key.trim().is_empty();
             if out.write_llm {
                 out.api_key = hunter_key.to_string();
             } else {
@@ -310,8 +328,12 @@ fn resolve_model(cfg: &config::LauncherConfig, hunter_key: &str, own_key: &str) 
         out.model.clear();
         out.api_key.clear();
         out.agent_models.clear();
+    } else {
+        // v0.1.30：本机地址在容器里访问不到，写进 `.env` 的必须是容器视角。
+        // 启动器自己做的连通性检测仍然用用户填的原始地址（见 `gateway::check_own_key`）。
+        out.base_url = config::container_view_url(&out.base_url);
     }
-    if !out.api_key.is_empty() {
+    if !out.api_key.is_empty() && !config::is_placeholder_model_key(&out.api_key) {
         crate::redact::register_secret(&out.api_key);
     }
     out
@@ -482,7 +504,7 @@ pub fn prepare(
         .ok()
         .and_then(|g| g.clone())
         .unwrap_or_default();
-    let m = resolve_model(&cfg, &hunter_key, &own_key);
+    let m = resolve_model(&cfg, &hunter_key, &own_key, false);
     config::write_env(&config::EnvInput {
         tag: &opts.tag,
         registry_prefix: &cfg.hunter.registry_prefix,
@@ -913,6 +935,21 @@ pub fn rewrite_env_and_override(
     cfg: &LauncherConfig,
     tag: &str,
 ) -> AppResult<()> {
+    write_env_only(state, cfg, tag, false)?;
+    config::write_override(&cfg.hunter.ports, &cfg.hunter.base_prefix)
+}
+
+/// 只重写 `.env`（不碰覆盖文件）。
+///
+/// 统一走这里之后，「哪些情况要写模型三项」只有 [`resolve_model`] 一处判据：
+/// 正常安装 / 升级 / 换源传 `force_write = false`；网页数据库写不进去、
+/// 降级回 `.env` 时传 `true`。
+pub(crate) fn write_env_only(
+    state: &AppState,
+    cfg: &LauncherConfig,
+    tag: &str,
+    force_write: bool,
+) -> AppResult<ResolvedModel> {
     // v0.1.26：没有官方 key 也照样重写（升级 / 换源必须能继续）。
     let hunter_key = state.hunter_key().unwrap_or_default();
     let own_key = state
@@ -921,7 +958,7 @@ pub fn rewrite_env_and_override(
         .ok()
         .and_then(|g| g.clone())
         .unwrap_or_default();
-    let m = resolve_model(cfg, &hunter_key, &own_key);
+    let m = resolve_model(cfg, &hunter_key, &own_key, force_write);
     // 升级 / 换源不要顺手改掉用户显式选过的数据源与走势预测。
     let old = config::parse_env_file(&paths::env_file());
     let pick = |k: &str| {
@@ -940,11 +977,11 @@ pub fn rewrite_env_and_override(
         llm_api_key: &m.api_key,
         schema_sanitize: m.sanitize,
         write_llm: m.write_llm,
-        agent_models: m.agent_models,
+        agent_models: m.agent_models.clone(),
         data_provider: pick("DATA_SOURCE_PROVIDER"),
         forecast_provider: pick("FORECAST_PROVIDER"),
     })?;
-    config::write_override(&cfg.hunter.ports, &cfg.hunter.base_prefix)
+    Ok(m)
 }
 
 /// 写 `~/.hunter/app/VERSION` 并把它收成 600（待办池 P2-16）。
@@ -1151,9 +1188,36 @@ pub fn start(
                 crate::linfo!("装完没挂定时备份：配置里 [backup] enabled = false");
                 "配置里自动备份是关着的，所以没有装定时任务（设置页可以打开）".to_string()
             };
+            // v0.1.30：六个服务健康之后，把这次选的模型写进网页的运行时配置。
+            //
+            // 2026-12-06 用户反馈：选了 DeepSeek、部署成功，`.env` 里却一个模型参数
+            // 都没有，网页首启向导又把人弹回来。根因是 `web_manage = true` 时
+            // 启动器只把 `.env` 清空，却没有把模型写进网页数据库。
+            //
+            // 自动模式只在网页「还没配置过」时补写；网页里已经有别的模型就保持原样
+            // （用户后来自己改的，不该被启动器覆盖）。写不进去时 `sync` 会降级写 `.env`
+            // 并重建 api / llm-shim / 对话引擎，保证网页至少能进得去。
+            let sync_note = match crate::modelsync::sync(state, crate::modelsync::SyncMode::Auto) {
+                Ok(r) => {
+                    if !r.message.is_empty() {
+                        crate::linfo!("模型同步：{}", r.message);
+                    }
+                    (!r.message.is_empty()).then_some(r.message)
+                }
+                Err(e) => {
+                    crate::lwarn!("模型同步没做成（不影响安装本身）：{}", e.msg);
+                    Some(format!(
+                        "模型没能写进网页：{}。网页可能仍会要求再配置一次。",
+                        e.msg
+                    ))
+                }
+            };
             if let Ok(mut g) = state.post_install.lock() {
                 g.clear();
                 g.push(note);
+                if let Some(s) = sync_note {
+                    g.push(s);
+                }
             }
             if let Ok(mut g) = state.services.lock() {
                 *g = v.clone();
@@ -1209,12 +1273,151 @@ pub struct EnvRow {
     pub reason: Option<String>,
 }
 
+/// 运行面板「当前模型」卡片要显示的那几项（v0.1.30）。
+///
+/// `configured` 说的是**网页那边能不能用**：`/api/setup/status` 的
+/// `llm.configured` 为真、地址与模型都读得到才算。读不到时才回退到
+/// 启动器配置（`source = "config"`），这时 `configured` 为假 —— 界面可以
+/// 照实显示「启动器里选的是 X，但网页还没写进去」。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelStatus {
+    pub configured: bool,
+    /// `db` / `env` / `config` / `none`
+    pub source: String,
+    pub base_url: String,
+    pub model: String,
+    /// 走的是不是 Hunter 内置额度网关
+    pub builtin: bool,
+    /// 地址是不是本机 / 局域网里的模型服务
+    pub local: bool,
+    /// 给人看的服务商名：`DeepSeek` / `本机 Ollama` / `Hunter 内置额度` …
+    pub provider: String,
+    /// 卡片第一行直接显示这一句：`DeepSeek · deepseek-flash` / `未配置`
+    pub label: String,
+}
+
+/// 从地址猜一个给人看的服务商名。认不出就显示主机名 —— 不编。
+pub fn model_provider_label(base_url: &str, builtin: bool) -> String {
+    if builtin {
+        return "Hunter 内置额度".to_string();
+    }
+    let host = crate::http::host_of(base_url.trim()).to_ascii_lowercase();
+    if host.is_empty() {
+        return String::new();
+    }
+    if config::is_local_model_base(base_url) {
+        return if host.contains("11434") {
+            "本机 Ollama".to_string()
+        } else {
+            "本机模型".to_string()
+        };
+    }
+    let named = [
+        ("deepseek", "DeepSeek"),
+        ("openai", "OpenAI"),
+        ("dashscope", "阿里云百炼"),
+        ("aliyuncs", "阿里云百炼"),
+        ("moonshot", "Moonshot"),
+        ("bigmodel", "智谱"),
+        ("zhipu", "智谱"),
+        ("siliconflow", "硅基流动"),
+        ("openrouter", "OpenRouter"),
+        ("groq", "Groq"),
+        ("together", "Together"),
+    ];
+    for (needle, name) in named {
+        if host.contains(needle) {
+            return name.to_string();
+        }
+    }
+    host
+}
+
+/// 网页状态优先、启动器配置兜底。**两个来源都拿不到才显示「未配置」。**
+pub fn model_status(
+    upstream: &crate::upstream::UpstreamFacts,
+    cfg: &LauncherConfig,
+    hunter_key_present: bool,
+) -> ModelStatus {
+    let from = |configured: bool, source: &str, base: &str, model: &str, builtin: bool| {
+        let base = base.trim().trim_end_matches('/').to_string();
+        let model = model.trim().to_string();
+        let local = !base.is_empty() && config::is_local_model_base(&base);
+        let provider = model_provider_label(&base, builtin);
+        let label = if model.is_empty() {
+            if provider.is_empty() {
+                "未配置".to_string()
+            } else {
+                provider.clone()
+            }
+        } else if provider.is_empty() {
+            model.clone()
+        } else {
+            format!("{provider} · {model}")
+        };
+        ModelStatus {
+            configured,
+            source: source.to_string(),
+            base_url: base,
+            model,
+            builtin,
+            local,
+            provider,
+            label,
+        }
+    };
+
+    // ① 网页自己说配好了（`configured = base_url and api_key and model`）。
+    if upstream.llm_configured == Some(true) {
+        let base = upstream.llm_base_url.clone().unwrap_or_default();
+        let model = upstream.llm_model.clone().unwrap_or_default();
+        if !base.is_empty() && !model.is_empty() {
+            let builtin = upstream.builtin_quota == Some(true) || base == gateway::LLM_BASE_URL;
+            return from(
+                true,
+                upstream.llm_source.as_deref().unwrap_or("db"),
+                &base,
+                &model,
+                builtin,
+            );
+        }
+    }
+
+    // ② 网页读不到 / 还没配置：回退到启动器里用户选的那一套。
+    match cfg.model.mode.as_str() {
+        "own" if !cfg.model.base_url.trim().is_empty() && !cfg.model.model.trim().is_empty() => {
+            from(
+                false,
+                "config",
+                &cfg.model.base_url,
+                &cfg.model.model,
+                false,
+            )
+        }
+        "gateway" if hunter_key_present => from(
+            false,
+            "config",
+            gateway::LLM_BASE_URL,
+            gateway::DEFAULT_MODEL,
+            true,
+        ),
+        _ => from(false, "none", "", "", false),
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeStatus {
     pub hunter_tag: Option<String>,
     pub quota: Option<gateway::QuotaInfo>,
     pub latest_tag: Option<String>,
+    /// **运行面板「当前模型」卡片**（v0.1.30）。
+    ///
+    /// 优先读本机网页的 `/api/setup/status`（`llm.configured / source /
+    /// base_url / model`），读不到或网页还没配置时才回退到启动器配置。
+    /// 界面不再靠「有没有官方 key」猜当前用什么模型。
+    pub current_model: ModelStatus,
     /// 「网页现在打得开吗」。**这是面板大标题唯一的依据**（I17 · P0-1）。
     ///
     /// 0.1.17 及以前这里是 `any(state == "running")` —— 只要有**任意一个**
@@ -1321,6 +1524,7 @@ pub fn runtime_status(state: &AppState) -> RuntimeStatus {
     let hunter_key_present = hunter_key.is_some();
     let quota = hunter_key.as_deref().and_then(cached_quota);
     let latest_tag = latest_hunter_tag();
+    let current_model = model_status(&up, &cfg, hunter_key_present);
 
     let docker = cfg_docker_label();
     // 「装完后允许在网页里更换模型」= 模型三项不在 .env 里，这里别假装是网关/自带的具体模型
@@ -1411,6 +1615,7 @@ pub fn runtime_status(state: &AppState) -> RuntimeStatus {
         hunter_tag: Some(cfg.hunter.tag.clone()),
         quota,
         latest_tag,
+        current_model,
         running,
         posture: rv.posture,
         web_ok,
@@ -1527,36 +1732,8 @@ fn cfg_docker_label() -> Option<String> {
 pub fn apply_model_change(state: &AppState) -> AppResult<String> {
     let cfg = state.config();
     // v0.1.26：没有官方 key 也能重写（网页管理模式 / 稍后配置）。
-    let hunter_key = state.hunter_key().unwrap_or_default();
-    let own_key = state
-        .own_key
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .unwrap_or_default();
-    let m = resolve_model(&cfg, &hunter_key, &own_key);
-    let old = config::parse_env_file(&paths::env_file());
-    let pick = |k: &str| {
-        old.get(k)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    };
-
-    config::write_env(&config::EnvInput {
-        tag: &cfg.hunter.tag,
-        registry_prefix: &cfg.hunter.registry_prefix,
-        ports: &cfg.hunter.ports,
-        hunter_key: &hunter_key,
-        model_mode: &cfg.model.mode,
-        llm_base_url: &m.base_url,
-        llm_model: &m.model,
-        llm_api_key: &m.api_key,
-        schema_sanitize: m.sanitize,
-        write_llm: m.write_llm,
-        agent_models: m.agent_models,
-        data_provider: pick("DATA_SOURCE_PROVIDER"),
-        forecast_provider: pick("FORECAST_PROVIDER"),
-    })?;
+    // v0.1.30：模型解析统一走 `write_env_only`，降级标志 `web_env_fallback` 也在这里生效。
+    let m = write_env_only(state, &cfg, &cfg.hunter.tag, false)?;
     linfo!(
         "已按模型模式 {} 重写 .env（模型 {}，地址 {}，网页管理={}）",
         cfg.model.mode,
@@ -2016,6 +2193,76 @@ mod tests {
         let (t, msg) = pick_install_tag("1.2.2", None);
         assert_eq!(t, "1.2.2");
         assert!(msg.unwrap().contains("查不到"));
+    }
+
+    #[test]
+    fn 当前模型优先读网页状态() {
+        let mut cfg = LauncherConfig::default();
+        cfg.model.mode = "own".into();
+        cfg.model.base_url = "https://api.deepseek.com/v1".into();
+        cfg.model.model = "deepseek-flash".into();
+        let up = crate::upstream::UpstreamFacts {
+            reachable: true,
+            llm_configured: Some(true),
+            llm_source: Some("db".into()),
+            llm_base_url: Some("http://host.docker.internal:11434/v1".into()),
+            llm_model: Some("deepseek-r1:7b".into()),
+            builtin_quota: Some(false),
+            ..Default::default()
+        };
+        let m = model_status(&up, &cfg, false);
+        assert!(m.configured);
+        assert_eq!(m.source, "db");
+        assert_eq!(m.label, "本机 Ollama · deepseek-r1:7b");
+        assert!(m.local);
+    }
+
+    #[test]
+    fn 网页没配置时回退启动器配置且标明来源() {
+        let mut cfg = LauncherConfig::default();
+        cfg.model.mode = "own".into();
+        cfg.model.base_url = "https://api.deepseek.com/v1".into();
+        cfg.model.model = "deepseek-flash".into();
+        let up = crate::upstream::UpstreamFacts {
+            reachable: true,
+            llm_configured: Some(false),
+            llm_source: Some("none".into()),
+            ..Default::default()
+        };
+        let m = model_status(&up, &cfg, false);
+        assert!(!m.configured);
+        assert_eq!(m.source, "config");
+        assert_eq!(m.label, "DeepSeek · deepseek-flash");
+    }
+
+    #[test]
+    fn 网关与未配置分得开() {
+        let mut cfg = LauncherConfig::default();
+        cfg.model.mode = "later".into();
+        let none = model_status(&crate::upstream::UpstreamFacts::default(), &cfg, false);
+        assert!(!none.configured);
+        assert_eq!(none.label, "未配置");
+
+        cfg.model.mode = "gateway".into();
+        let gw = model_status(&crate::upstream::UpstreamFacts::default(), &cfg, true);
+        assert!(gw.builtin);
+        assert_eq!(gw.label, "Hunter 内置额度 · hunter-chat");
+    }
+
+    #[test]
+    fn 服务商名认不出就用主机名() {
+        assert_eq!(
+            model_provider_label("https://api.deepseek.com/v1", false),
+            "DeepSeek"
+        );
+        assert_eq!(
+            model_provider_label("http://localhost:11434/v1", false),
+            "本机 Ollama"
+        );
+        assert_eq!(
+            model_provider_label("https://api.example.com/v1", false),
+            "api.example.com"
+        );
     }
 
     #[test]
