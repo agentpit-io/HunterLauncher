@@ -136,7 +136,7 @@ reasons 用中文，每条一句话，至少一条。approve 为 false 时要写
 /// * `calls` —— 诊断员给的计划（已经过 [`actions::plan`] 校验）
 /// * `why` —— 诊断员给的那句原因
 /// * `evidence` —— 侦察员采的证据（**原样**给复核员，它要拿来对原话）
-pub fn review(calls: &[Call], why: &str, evidence: &str, key: &str) -> Verdict {
+pub fn review(calls: &[Call], why: &str, evidence: &str, route: &super::ai::Route) -> Verdict {
     let t = Instant::now();
     let granted = crate::config::LauncherConfig::load().assist.grant_set();
     let user = user_message(calls, why, evidence, granted);
@@ -148,9 +148,9 @@ pub fn review(calls: &[Call], why: &str, evidence: &str, key: &str) -> Verdict {
     // `max_tokens` 与诊断员一样给 2000：复核员的**输出**很短（一个小 JSON），
     // 但思考型模型的 thinking 也算在输出预算里 —— I7 实测 1200 时撞到过一次
     // 「回的不是 JSON」（4,436 token 里几乎全花在思考上，JSON 没写完）。
-    let resp = match super::ai::call_gateway_plain(&messages, key, Duration::from_secs(45), 2000) {
+    let resp = match super::ai::call_plain(route, &messages, Duration::from_secs(45), 2000) {
         Ok(r) => r,
-        Err(d) => return Verdict::unavailable(d.message()),
+        Err(e) => return Verdict::unavailable(e.message()),
     };
     let tokens = resp
         .get("usage")
@@ -333,24 +333,29 @@ pub fn user_message(
 }
 
 /// 把复核结果发成事件流里那张**单独的「复核」卡片**。
+///
+/// **「复核做不成」与「复核否决」是两种状态，不能都写成「否决」**：
+/// 前者是模型这条路没走通（没 key、连不上、预算到头），后者是模型真的说了不行。
+/// 0.1.27 在用户 Mac 上把前者显示成了「否决」，用户看到的是「AI 说不行」，
+/// 实际一个字都没审过 —— 这是两件完全不同的事。
 pub fn emit_card(bus: &Bus, parent: u64, v: &Verdict) -> u64 {
-    let mut d = EventDraft::new(
-        Kind::Review,
-        if v.approve {
-            "复核：放行"
-        } else {
-            "复核：否决"
-        },
-    )
-    .under(parent)
-    .status(if v.approve { Status::Ok } else { Status::Warn })
-    .detail(v.reasons.join("；"))
-    .tokens(v.tokens)
-    .elapsed(v.elapsed_ms);
+    // 三种状态在界面上也要看起来是三件事：没做成（跳过）= 灰，
+    // 放行 = 绿，否决 = 黄。0.1.27 把前两种都涂成了「否决」。
+    let (title, status) = match (&v.degraded, v.approve) {
+        (Some(_), _) => ("复核：没做成", Status::Skipped),
+        (None, true) => ("复核：放行", Status::Ok),
+        (None, false) => ("复核：否决", Status::Warn),
+    };
+    let mut d = EventDraft::new(Kind::Review, title)
+        .under(parent)
+        .status(status)
+        .detail(v.reasons.join("；"))
+        .tokens(v.tokens)
+        .elapsed(v.elapsed_ms);
     d = d.tech("第二个模型，单独的提示词，只判「会不会伤到你已有的东西」「对不对得上证据」");
     d = d.tech("复核通过 ≠ 可以执行：守卫与你的确认这两道照样要过");
     if let Some(x) = &v.degraded {
-        d = d.tech(format!("降级：{x}"));
+        d = d.tech(format!("没有完成复核：{x}"));
     }
     bus.emit(d)
 }

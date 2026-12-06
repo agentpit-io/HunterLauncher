@@ -88,16 +88,18 @@ pub struct UpgradeRepairer {
 impl UpgradeRepairer {
     /// 建一次自愈会话。
     ///
-    /// `mode` / `key` 与安装那条路同源（用户在设置里选的档位、`hunter_key`）。
+    /// `mode` / `key` / `own` 与安装那条路同源（授权档位、`hunter_key`、
+    /// 用户在模型页填的自带模型）。
     /// **AI 关着也不影响**：规则层是确定性的，`mode == Off` 时它照样给出计划，
     /// 只是模型那一层不问 —— 这正是「规则优先」的意义。
-    pub(crate) fn new(
+    pub(crate) fn with_own_model(
         bus: Arc<Bus>,
         mode: Mode,
         key: Option<String>,
+        own: Option<crate::assist::ai::OwnModel>,
         cancel: Arc<AtomicBool>,
     ) -> Self {
-        let mut orch = Orchestrator::new(bus, mode, key, cancel);
+        let mut orch = Orchestrator::with_own_model(bus, mode, key, own, cancel);
         // 升级的回合预算：整轮 5 个（见文件头）。token 上限沿用安装那份 ——
         // 它防的是「模型被反复问」，与步骤语义无关。
         orch.set_budget(Budget {

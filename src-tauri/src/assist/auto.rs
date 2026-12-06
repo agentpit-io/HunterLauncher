@@ -160,6 +160,25 @@ impl From<Step> for Stage {
     }
 }
 
+/// 复核结果对当前计划的三条去向（0.1.28，见 [`Orchestrator::review_gate`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReviewGate {
+    /// 复核通过
+    Pass,
+    /// 复核做不成，但计划里只有 `install_runtime` —— 允许继续
+    ExemptInstallRuntime,
+    /// 不放行（复核否决，或做不成而计划里还有别的 Sensitive 动作）
+    Reject,
+}
+
+/// 复核做不成、但 `install_runtime` 继续执行时，界面上那张卡片说的那句话。
+pub(crate) const INSTALL_RUNTIME_REVIEW_EXEMPT: &str = "这一步只动 Hunter 自己的运行时，继续执行。";
+
+/// 那张卡片的完整文案。抽成函数是为了让单测钉住**上屏的那句话本身**。
+pub(crate) fn review_exempt_note(reason: &str) -> String {
+    format!("复核这一步做不了（{reason}），但{INSTALL_RUNTIME_REVIEW_EXEMPT}")
+}
+
 /// 一次自动安装的结果。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -284,6 +303,9 @@ pub struct Orchestrator {
     pub bus: Arc<Bus>,
     mode: Mode,
     key: Option<String>,
+    /// 自带 key 模式下用户自己的模型（0.1.28）。有它就优先走它 ——
+    /// 复核 / 诊断不该因为「没有 hunter key」而在装 Docker 这一步卡死。
+    own: Option<super::ai::OwnModel>,
     /// 用过的回合数（一个回合 = 一次诊断→执行→验证）
     rounds: usize,
     tokens: u64,
@@ -341,14 +363,33 @@ pub struct Orchestrator {
     interactive: bool,
     /// 修复回合的预算（安装/升级各一份，见 [`Budget`]）。
     budget: Budget,
+    /// 修复回合里**最后一个执行失败的原话**（0.1.28）。
+    ///
+    /// 为什么需要它：`install_runtime` 失败时，兜底链给的那条错误里带着
+    /// 「三条路各自失败的原话」，但 `run_step_with_repair` 最后返回的是
+    /// **最初那一步**的错误（「这台机器上找不到 docker」）。不把这条更具体的
+    /// 原话带出去，用户与诊断包就只看得到一句笼统的话 —— 0.1.27 的现场正是这样。
+    last_action_error: Option<AppError>,
 }
 
 impl Orchestrator {
     pub fn new(bus: Arc<Bus>, mode: Mode, key: Option<String>, cancel: Arc<AtomicBool>) -> Self {
+        Self::with_own_model(bus, mode, key, None, cancel)
+    }
+
+    /// 带「用户自己的模型」的那一版。**有它就优先用它**，没有才回落 hunter key。
+    pub fn with_own_model(
+        bus: Arc<Bus>,
+        mode: Mode,
+        key: Option<String>,
+        own: Option<super::ai::OwnModel>,
+        cancel: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             bus,
             mode,
             key,
+            own,
             rounds: 0,
             tokens: 0,
             solved: 0,
@@ -368,6 +409,7 @@ impl Orchestrator {
             rebound: Vec::new(),
             interactive: true,
             budget: Budget::install(),
+            last_action_error: None,
         }
     }
 
@@ -1015,7 +1057,9 @@ impl Orchestrator {
                             }
                             continue; // 下一圈的 run_step 就是验证
                         }
-                        Ok(false) => return Err(e),
+                        // 修复动作自己失败时，它的原话比最初那一步更具体
+                        // （`install_runtime` 的三条路线原话就在这里面）
+                        Ok(false) => return Err(self.last_action_error.take().unwrap_or(e)),
                         Err(re) => {
                             crate::lwarn!("修复回合本身出错了：{}", re.msg);
                             return Err(e);
@@ -1655,6 +1699,8 @@ impl Orchestrator {
         issue_rounds: usize,
     ) -> AppResult<bool> {
         self.rounds += 1;
+        // 这一回合还没执行任何动作，先把上一回合留下的原话清掉
+        self.last_action_error = None;
         self.tick(&format!("正在解决：{}", e.code.title()));
 
         let issue = self.bus.emit(
@@ -1852,6 +1898,9 @@ impl Orchestrator {
                         Some(t.elapsed().as_millis() as u64),
                     );
                     self.failed_actions.insert(call.id.clone());
+                    // 留住这条更具体的原话 —— 尤其是 `install_runtime`：
+                    // 兜底链会把三条路线各自失败的原因写在这条错误里。
+                    self.last_action_error = Some(err.clone());
                     // 后面那些动作多半是接着这一个来的（启动运行时 → 等它就绪），
                     // 前一个没成，后一个只会白等 —— 这一轮到此为止
                     break;
@@ -1900,6 +1949,40 @@ impl Orchestrator {
             self.say_cannot(issue, &what, &why);
         }
         Ok(false)
+    }
+
+    /// 复核结果怎么用。**「复核做不成」与「复核否决」是两件事**（0.1.28）。
+    ///
+    /// 唯一的豁免：计划里**所有** `Sensitive` 动作都只是 `install_runtime`，
+    /// 而复核是因为模型这条路走不通（没 key / 连不上 / 预算到头 / AI 关着）
+    /// 才没做成。这一条动作全程用户态、只写 `~/.hunter/runtime`、每个下载都
+    /// 按清单校验，OrbStack / Homebrew 真要提权时会当场弹系统授权框 ——
+    /// 没有理由因为「复核员不在场」把它卡死。
+    ///
+    /// **红线：豁免只给它一个动作。** 计划里只要还有别的 `Sensitive`
+    /// （删运行时、接管已有 Hunter、……），复核做不成仍然一律不放行；
+    /// 复核明确否决时**任何**动作都不豁免。
+    pub(crate) fn review_gate(v: &super::reviewer::Verdict, calls: &[Call]) -> ReviewGate {
+        if v.approve {
+            return ReviewGate::Pass;
+        }
+        if v.degraded.is_none() {
+            // 模型真的说了「不行」—— 不豁免，问下一趟
+            return ReviewGate::Reject;
+        }
+        let sensitive: Vec<&Call> = calls
+            .iter()
+            .filter(|c| {
+                actions::spec(&c.id)
+                    .map(|s| s.level == guard::Level::Sensitive)
+                    .unwrap_or(false)
+            })
+            .collect();
+        if !sensitive.is_empty() && sensitive.iter().all(|c| c.id == "install_runtime") {
+            ReviewGate::ExemptInstallRuntime
+        } else {
+            ReviewGate::Reject
+        }
     }
 
     /// 规则 → 模型 → 复核员，选出一串要执行的动作。
@@ -1952,30 +2035,71 @@ impl Orchestrator {
                 return Some((calls, why, by));
             }
             let v = self.review(issue, &calls, &why, ev);
-            if v.approve {
-                return Some((calls, why, by));
+            match Self::review_gate(&v, &calls) {
+                ReviewGate::Pass => return Some((calls, why, by)),
+                ReviewGate::ExemptInstallRuntime => {
+                    // **复核没做成 ≠ 否决。** 计划里只有 install_runtime 时放行，
+                    // 并在界面上明说「没复核，但这一步只动 Hunter 自己的运行时」。
+                    let reason = v
+                        .degraded
+                        .clone()
+                        .unwrap_or_else(|| "模型不可用".to_string());
+                    let detail = review_exempt_note(&reason);
+                    crate::lwarn!(
+                        "复核这一步没能做成（{reason}）；计划只有 install_runtime，\
+                         按豁免继续执行（只动 ~/.hunter/runtime）"
+                    );
+                    self.bus.emit(
+                        EventDraft::new(Kind::Review, "复核做不了，这一步继续")
+                            .under(issue)
+                            .status(Status::Warn)
+                            .detail(detail)
+                            .tech(
+                                "豁免只给 install_runtime：其他 Sensitive 动作复核做不成时\
+                                 一律不放行；复核明确否决时任何动作都不放行",
+                            ),
+                    );
+                    return Some((calls, why, by));
+                }
+                ReviewGate::Reject => {}
             }
-            // 否决。理由进证据，下一趟诊断员看得到
-            let note = format!(
-                "复核员否决了上一个计划（{}）：{}",
-                calls
-                    .iter()
-                    .map(|c| c.id.as_str())
-                    .collect::<Vec<_>>()
-                    .join("、"),
-                v.reasons.join("；")
-            );
+            let ids = calls
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>()
+                .join("、");
+            // **两种情况在日志里也要分得开**：复核没做成 / 复核员否决
+            let (note, advice) = match &v.degraded {
+                Some(d) => (
+                    format!("复核没能做成（{d}），不是否决：计划（{ids}）没有放行。"),
+                    "换一个不需要复核的办法，或者如实说做不到。",
+                ),
+                None => (
+                    format!("复核员否决了上一个计划（{ids}）：{}", v.reasons.join("；")),
+                    "换一个不会碰到这些东西的办法，或者如实说做不到。",
+                ),
+            };
             crate::lwarn!("{note}");
-            ev.notes.push(format!(
-                "{note}。换一个不会碰到这些东西的办法，或者如实说做不到。"
-            ));
+            ev.notes.push(format!("{note}{advice}"));
             if skip_rules {
-                // 已经重来过一趟了，第二趟还被否决 —— 不再猜
+                // 已经重来过一趟了，第二趟还是不行 —— 不再猜。
+                // 「复核没做成」与「复核否决」在卡片上也要分开说。
+                let (title, detail) = if let Some(d) = &v.degraded {
+                    (
+                        "这一步没能完成复核",
+                        format!("复核做不了（{d}），而这个办法不只有装运行时，不能放行。"),
+                    )
+                } else {
+                    (
+                        "这个办法没能过复核",
+                        "换了一个办法还是没过，不再继续试了".to_string(),
+                    )
+                };
                 self.bus.emit(
-                    EventDraft::new(Kind::Failed, "这个办法没能过复核")
+                    EventDraft::new(Kind::Failed, title)
                         .under(issue)
                         .status(Status::Failed)
-                        .detail("换了一个办法还是没过，不再继续试了"),
+                        .detail(detail),
                 );
                 if let Some((what, why)) = cannot_do(e) {
                     self.say_cannot(issue, &what, &why);
@@ -2393,11 +2517,26 @@ impl Orchestrator {
 
     // ── 复核员（第二个模型角色，I7） ─────────────────────────────────────
 
+    /// 这一次复核 / 诊断该走哪条模型路。
+    ///
+    /// **顺序是固定的：用户自己的模型 → 官方网关 + hunter key。**
+    /// 两条都没有时返回 `None`，由调用方给出「两条都没有」的人话原因 ——
+    /// 不能一律说「没有 hunter key」（用户明明填了自己的模型）。
+    pub(crate) fn model_route(&self) -> Option<super::ai::Route> {
+        if let Some(o) = &self.own {
+            return Some(super::ai::Route::Own(o.clone()));
+        }
+        self.key
+            .clone()
+            .filter(|k| !k.trim().is_empty())
+            .map(super::ai::Route::Gateway)
+    }
+
     /// 计划里含 `Sensitive` 动作时走这一趟。事件流里单独一张「复核」卡片。
     ///
     /// 复核这件事本身要花 token，所以也吃同一份预算；预算到头 / 没 key /
-    /// AI 关着的时候**不是默认放行**，而是「复核做不成」—— 那一条随后会落到
-    /// 「需要你」卡片上，由用户自己拍板。
+    /// AI 关着的时候**不是默认放行**，而是「复核做不成」—— 那一条随后按
+    /// [`Orchestrator::review_gate`] 处理（只有 `install_runtime` 会豁免）。
     fn review(
         &mut self,
         parent: u64,
@@ -2413,9 +2552,11 @@ impl Orchestrator {
                 self.tokens
             ))
         } else {
-            match self.key.clone() {
-                Some(k) => super::reviewer::review(calls, why, &ev.to_prompt(), &k),
-                None => super::reviewer::Verdict::unavailable("还没有可用的 hunter key"),
+            match self.model_route() {
+                Some(route) => super::reviewer::review(calls, why, &ev.to_prompt(), &route),
+                None => super::reviewer::Verdict::unavailable(
+                    "既没有 hunter key，也没有可用的自带模型配置",
+                ),
             }
         };
         self.tokens += v.tokens;
@@ -2440,8 +2581,11 @@ impl Orchestrator {
             self.degrade(parent, "AI 那一层在设置里关着，只用确定性规则。");
             return None;
         }
-        let Some(key) = self.key.clone() else {
-            self.degrade(parent, "还没有可用的 hunter key，问不了模型。");
+        let Some(route) = self.model_route() else {
+            self.degrade(
+                parent,
+                "既没有 hunter key，也没有可用的自带模型配置，问不了模型。",
+            );
             return None;
         };
         if self.tokens >= MAX_TOKENS {
@@ -2465,7 +2609,7 @@ impl Orchestrator {
                 stage.title, e.code.as_str(), crate::redact::redact(&e.msg), ev.to_prompt()
             )}),
         ];
-        let resp = match super::ai::call_gateway(&messages, &key) {
+        let resp = match super::ai::call_with_tools(&route, &messages) {
             Ok(r) => r,
             Err(d) => {
                 self.bus.finish(
@@ -3256,7 +3400,15 @@ pub fn narrate_issue(e: &AppError) -> String {
 
 /// 问题卡片右边那句。数字全部来自 `AppError` 里的真实内容。
 pub fn narrate_detail(e: &AppError) -> String {
-    crate::redact::mask_home(&crate::redact::redact(&first_line(&e.msg)))
+    // `E_DOCKER_MISSING` 的原话里带着**每一条路线失败的原话**（0.1.28）。
+    // 只取第一行的话，界面上就只剩「三条路都试过了」——
+    // 用户看得见「失败了」，却看不见「为什么失败」。
+    let text = if matches!(e.code, Code::DockerMissing) {
+        e.msg.lines().take(12).collect::<Vec<_>>().join("\n")
+    } else {
+        first_line(&e.msg).to_string()
+    };
+    crate::redact::mask_home(&crate::redact::redact(&text))
 }
 
 /// **启动器自己做不到**的那几件事：说清是什么、为什么。
@@ -3295,7 +3447,7 @@ fn cannot_do(e: &AppError) -> Option<(String, String)> {
         }
         Code::DockerMissing => Some((
             "三条路都没能把 Docker 装起来".to_string(),
-            "每一条失败的原话都在上面，也会一起打进诊断包。".to_string(),
+            "每一条失败的原话都写在这条消息里，也会一起打进诊断包。".to_string(),
         )),
         Code::CredHelper => Some((
             "你的 Docker 配置里指定了一个这台电脑上不存在的登录助手".to_string(),
@@ -3981,6 +4133,123 @@ mod tests {
             plan.as_ref().is_none_or(|(c, _)| c[0].id != "fix_vm_dns"),
             "{plan:?}"
         );
+    }
+
+    // ── 0.1.28：没有 hunter key 也能装 Docker ──────────────────────────
+
+    fn own_deepseek() -> crate::assist::ai::OwnModel {
+        crate::assist::ai::OwnModel {
+            base_url: "https://api.deepseek.com/v1".into(),
+            model: "deepseek-chat".into(),
+            api_key: "sk-0123456789abcdef".into(),
+        }
+    }
+
+    /// 验收 1：**只有自带模型、没有 hunter key** 时，复核走自带模型。
+    #[test]
+    fn 只有自带模型时复核走自带模型() {
+        let o = Orchestrator::with_own_model(
+            bus(),
+            Mode::Auto,
+            None, // 没有 hunter key
+            Some(own_deepseek()),
+            Arc::new(AtomicBool::new(false)),
+        );
+        match o.model_route() {
+            Some(crate::assist::ai::Route::Own(m)) => {
+                assert_eq!(m.model, "deepseek-chat");
+                assert_eq!(m.api_key, "sk-0123456789abcdef");
+            }
+            other => panic!("有自带模型时不该回落 hunter 网关：{other:?}"),
+        }
+        // 复核 / 诊断都会拿着这条 route 去调模型（这里不发请求，只钉住选择逻辑）
+    }
+
+    /// 验收 2：**没有 hunter key、自带模型也连不上**时，
+    /// `install_runtime` 仍然放行，卡片文案写清楚「只动 Hunter 自己的运行时」。
+    #[test]
+    fn 复核做不成时_install_runtime_仍然放行且文案说清楚() {
+        let v = super::super::reviewer::Verdict::unavailable(
+            "你自己的模型（127.0.0.1:1） 连不上：连接被拒绝",
+        );
+        let calls = vec![Call::new("install_runtime")];
+        assert_eq!(
+            Orchestrator::review_gate(&v, &calls),
+            ReviewGate::ExemptInstallRuntime
+        );
+        // 卡片上说的人话：原因 + 只动运行时 + 继续执行
+        let detail = review_exempt_note(&v.degraded.clone().unwrap_or_default());
+        assert!(detail.contains("你自己的模型"), "{detail}");
+        assert!(detail.contains("只动 Hunter 自己的运行时"), "{detail}");
+        assert!(detail.contains("继续执行"), "{detail}");
+        // 前面带一个 Safe 动作（等它就绪）也不影响这条豁免
+        assert_eq!(
+            Orchestrator::review_gate(
+                &v,
+                &[
+                    Call::new("install_runtime"),
+                    Call::with("wait_daemon", "seconds", "120"),
+                ]
+            ),
+            ReviewGate::ExemptInstallRuntime
+        );
+    }
+
+    /// 验收 3：**其他 Sensitive 动作在同样条件下仍然否决**。
+    /// 豁免只给 `install_runtime` 一个动作，绝不扩大。
+    #[test]
+    fn 复核做不成时其他_sensitive_动作仍然不放行() {
+        let v = super::super::reviewer::Verdict::unavailable("你自己的模型（127.0.0.1:1） 连不上");
+        for calls in [
+            vec![Call::new("reuse_existing_hunter")],
+            vec![Call::new("uninstall_builtin_runtime")],
+            vec![Call::new("repair_builtin_runtime")],
+            // 和 install_runtime 混在一起也不行 —— 另一个动作没人审过
+            vec![
+                Call::new("install_runtime"),
+                Call::new("uninstall_builtin_runtime"),
+            ],
+        ] {
+            assert_eq!(
+                Orchestrator::review_gate(&v, &calls),
+                ReviewGate::Reject,
+                "{calls:?} 不该被 install_runtime 的豁免带过去"
+            );
+        }
+        // 复核**明确否决**时，连 install_runtime 也不豁免
+        let denied = super::super::reviewer::Verdict {
+            approve: false,
+            reasons: vec!["会删掉用户的数据卷".into()],
+            tokens: 10,
+            elapsed_ms: 10,
+            degraded: None,
+        };
+        assert_eq!(
+            Orchestrator::review_gate(&denied, &[Call::new("install_runtime")]),
+            ReviewGate::Reject
+        );
+        // 复核通过时正常放行
+        let approved = super::super::reviewer::Verdict {
+            approve: true,
+            reasons: vec!["只动 ~/.hunter".into()],
+            tokens: 10,
+            elapsed_ms: 10,
+            degraded: None,
+        };
+        assert_eq!(
+            Orchestrator::review_gate(&approved, &[Call::new("install_runtime")]),
+            ReviewGate::Pass
+        );
+    }
+
+    /// 两条模型路都没有时，原因要说「两条都没有」，不能只说没有 hunter key。
+    #[test]
+    fn 两条模型路都没有时原因说全() {
+        let mut o = orch(Mode::Auto);
+        let v = o.review(0, &[Call::new("install_runtime")], "要装一套", &ev_empty());
+        let reason = v.degraded.unwrap_or_default();
+        assert!(reason.contains("hunter key"), "{reason}");
+        assert!(reason.contains("自带模型"), "{reason}");
     }
 
     /// I9 的 P0-3：`can_resume_install` 的判据得站得住。

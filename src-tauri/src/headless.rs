@@ -654,7 +654,7 @@ fn cmd_auto(st: &AppState, args: &Args) -> AppResult<()> {
 
     // 2) 授权档位。命令行给了就用命令行的，并**像界面一样把授权记下来**
     let mut cfg = st.config();
-    apply_headless_model(args, &mut cfg, key.is_some())?;
+    apply_headless_model(args, &mut cfg, key.is_some(), st)?;
     cfg.save()?;
     st.set_config(cfg.clone());
     let asked = asked_mode(args.assist_mode.as_deref(), args.auto);
@@ -708,7 +708,8 @@ fn cmd_auto(st: &AppState, args: &Args) -> AppResult<()> {
         data_provider: args.data_provider.clone(),
     };
     let bus = std::sync::Arc::new(Bus::new(Box::new(Stdout::new()), true));
-    let mut orch = Orchestrator::new(bus, mode, key.clone(), st.cancel.clone());
+    let mut orch =
+        Orchestrator::with_own_model(bus, mode, key.clone(), st.own_model(), st.cancel.clone());
     if stdin_is_tty {
         // 人就在终端前面 —— 把问题打出来、读一行回答（I7 · P1-25）
         orch.set_answer_reader(Box::new(|question, choices| {
@@ -912,7 +913,7 @@ fn cmd_install(st: &AppState, args: &Args) -> AppResult<()> {
         Some(t) => t.clone(),
         None => flow::install_tag(&cfg.hunter.tag, |l| println!("  {l}")),
     };
-    apply_headless_model(args, &mut cfg, key.is_some())?;
+    apply_headless_model(args, &mut cfg, key.is_some(), st)?;
     st.set_config(cfg.clone());
     let opts = InstallOptions {
         registry: args.registry.clone(),
@@ -1227,6 +1228,7 @@ fn apply_headless_model(
     args: &Args,
     cfg: &mut config::LauncherConfig,
     has_key: bool,
+    st: &AppState,
 ) -> AppResult<()> {
     if args.data_provider.is_some() {
         // 值合法性在这里就拦下来，别等写进 .env 才发现
@@ -1375,6 +1377,11 @@ fn apply_headless_model(
     cfg.model.preset_id = preset_id;
     cfg.model.web_manage = false;
     cfg.model.agent_models = agents;
+    // 复核员 / 诊断员要用它（0.1.28）。命令行的 key 只在内存里，
+    // 不交给 AppState 的话，`.env` 还没写出来时它们只会看到「没有 key」。
+    if !key.trim().is_empty() {
+        st.set_own_key(&key);
+    }
     crate::linfo!(
         "命令行自带模型：preset={} 地址={} 模型={}（不打印 key）",
         cfg.model.preset_id,
@@ -1631,7 +1638,7 @@ fn cmd_assist(st: &AppState, args: &Args) -> AppResult<()> {
     let mut total;
     let mut rounds = 0usize;
     loop {
-        let snap = crate::assist::ask(key.clone())?;
+        let snap = crate::assist::ask(key.clone(), st.own_model())?;
         total = snap.total_tokens;
         if let Some(d) = &snap.degraded {
             println!("  ⚠ 退回确定性规则（{:?}）", d.reason);
@@ -1798,9 +1805,21 @@ fn cmd_review(st: &AppState, args: &Args) -> AppResult<()> {
     println!("\n  诊断员给的理由：{why}");
     println!("  正在问复核员（独立提示词、不带诊断员的对话历史、不给工具表）…");
     let t = Instant::now();
-    let v = reviewer::review(&calls, &why, &ev.to_prompt(), &key);
+    // 有自带模型就用自带模型，没有才走官方网关（0.1.28）
+    let route = st
+        .own_model()
+        .map(crate::assist::ai::Route::Own)
+        .unwrap_or(crate::assist::ai::Route::Gateway(key));
+    let v = reviewer::review(&calls, &why, &ev.to_prompt(), &route);
     println!();
-    println!("  结论：{}", if v.approve { "通过" } else { "否决" });
+    println!(
+        "  结论：{}",
+        match (&v.degraded, v.approve) {
+            (Some(_), _) => "复核没做成",
+            (None, true) => "通过",
+            (None, false) => "否决",
+        }
+    );
     for r in &v.reasons {
         println!("    · {r}");
     }
@@ -2720,8 +2739,13 @@ fn cmd_upgrade(st: &AppState, args: &Args) -> AppResult<()> {
         false,
     ));
     let mode = config::LauncherConfig::load().assist.mode();
-    let mut repairer =
-        crate::upgrade_repair::UpgradeRepairer::new(bus, mode, st.hunter_key(), st.cancel.clone());
+    let mut repairer = crate::upgrade_repair::UpgradeRepairer::with_own_model(
+        bus,
+        mode,
+        st.hunter_key(),
+        st.own_model(),
+        st.cancel.clone(),
+    );
     let r = crate::upgrade::upgrade(
         st,
         &target,

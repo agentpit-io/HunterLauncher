@@ -172,6 +172,49 @@ impl AppState {
         }
     }
 
+    /// 自带 key 模式下**复核员与诊断员该用的那一份配置**（0.1.28）。
+    ///
+    /// 只有 `model.mode == "own"`、地址与模型名都填了才算有。key 先看内存
+    /// （向导途中 `.env` 还没写出来），再按「地址没变才沿用」的规矩从 `.env` 读回。
+    /// 本机模型（Ollama / vLLM）允许空 key。
+    pub fn own_model(&self) -> Option<crate::assist::ai::OwnModel> {
+        let cfg = self.config();
+        if cfg.model.mode != "own" {
+            return None;
+        }
+        let base_url = cfg.model.base_url.trim().trim_end_matches('/').to_string();
+        let model = cfg.model.model.trim().to_string();
+        if base_url.is_empty() || model.is_empty() {
+            return None;
+        }
+        let mut key = self
+            .own_key
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_default();
+        if key.trim().is_empty() {
+            // 上次写进 `.env` 的那把只在地址没变时沿用 —— 换了服务商还用旧 key
+            // 只会得到一条 401，不如当没有。
+            let env = config::parse_env_file(&paths::env_file());
+            let same_base = env
+                .get("LLM_BASE_URL")
+                .map(|b| b.trim().trim_end_matches('/') == base_url)
+                .unwrap_or(false);
+            if same_base {
+                key = env.get("LLM_API_KEY").cloned().unwrap_or_default();
+            }
+        }
+        if !key.trim().is_empty() {
+            crate::redact::register_secret(&key);
+        }
+        Some(crate::assist::ai::OwnModel {
+            base_url,
+            model,
+            api_key: key,
+        })
+    }
+
     /// 记一条遥测事件。**开关默认关着**，绝大多数机器上这一句什么都不做
     /// （`telemetry::record` 第一件事就是看这个布尔值）。
     pub fn tele(&self, event: &str, fields: &[(&str, crate::telemetry::Field)]) {

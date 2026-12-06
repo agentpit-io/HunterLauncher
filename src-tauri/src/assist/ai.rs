@@ -186,9 +186,9 @@ pub fn start(report: &Report) -> Session {
 /// 跑一轮。
 ///
 /// 返回 `Err(Degrade)` 表示这一层用不了，调用方退回第一层的静态指引。
-pub fn step(session: &mut Session, key: &str) -> Result<Turn, Degrade> {
+pub fn step(session: &mut Session, route: &Route) -> Result<Turn, CallError> {
     if session.round_count() >= MAX_ROUNDS {
-        return Err(Degrade::RoundsExhausted);
+        return Err(CallError::gateway(Degrade::RoundsExhausted));
     }
     // 上一轮用户确认执行过的动作，结果带上去
     if !session.follow_up.is_empty() {
@@ -200,7 +200,7 @@ pub fn step(session: &mut Session, key: &str) -> Result<Turn, Degrade> {
         session.follow_up.clear();
     }
 
-    let resp = call_gateway(&session.messages, key)?;
+    let resp = call_with_tools(route, &session.messages)?;
     Ok(apply_response(session, &resp))
 }
 
@@ -592,12 +592,110 @@ pub fn tools_json() -> serde_json::Value {
     serde_json::Value::Array(items)
 }
 
-pub(crate) fn call_gateway(
+/// 用户自己填的 OpenAI 兼容模型（自带 key 模式）。
+///
+/// 0.1.28 起复核员与诊断员在**有这一份配置时优先用它**：新用户可能还没有
+/// hunter key，但已经在向导里把 DeepSeek 之类填好并测通过了。复核 / 诊断
+/// 如果只认 hunter key，就会在「装 Docker」这一步必然失败（0.1.27 的现场）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnModel {
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+}
+
+impl OwnModel {
+    pub fn host(&self) -> String {
+        crate::http::host_of(self.base_url.trim())
+    }
+    pub fn label(&self) -> String {
+        format!("你自己的模型（{}）", self.host())
+    }
+    fn chat_url(&self) -> String {
+        format!(
+            "{}/chat/completions",
+            self.base_url.trim().trim_end_matches('/')
+        )
+    }
+}
+
+/// 一次模型调用走哪条路。
+///
+/// **顺序是固定的：有自己的模型就用自己的，没有才走官方网关 + hunter key。**
+/// 两条都不可用时调用方会拿到一条人话原因（见 [`CallError`]）。
+#[derive(Debug, Clone)]
+pub enum Route {
+    /// 官方网关 + hunter key
+    Gateway(String),
+    /// 用户自己的 OpenAI 兼容模型
+    Own(OwnModel),
+}
+
+impl Route {
+    pub fn label(&self) -> String {
+        match self {
+            Route::Gateway(_) => "Hunter 官方网关".to_string(),
+            Route::Own(o) => o.label(),
+        }
+    }
+    fn chat_url(&self) -> String {
+        match self {
+            Route::Gateway(_) => CHAT_URL.to_string(),
+            Route::Own(o) => o.chat_url(),
+        }
+    }
+    fn model(&self) -> &str {
+        match self {
+            Route::Gateway(_) => gateway::DEFAULT_MODEL,
+            Route::Own(o) => o.model.trim(),
+        }
+    }
+    fn auth(&self) -> Option<String> {
+        match self {
+            Route::Gateway(k) if !k.trim().is_empty() => Some(format!("Bearer {}", k.trim())),
+            Route::Own(o) if !o.api_key.trim().is_empty() => {
+                Some(format!("Bearer {}", o.api_key.trim()))
+            }
+            // 本机模型（Ollama / vLLM）允许空 key，此时索性不发 Authorization
+            _ => None,
+        }
+    }
+}
+
+/// 一次调用失败。**`reason` 是给人看的一句话**，不是错误码。
+///
+/// 自带模型失败时必须说「你自己的模型（host）连不上」，不能一律说
+/// 「没有 hunter key」—— 后者在用户明明填了 key 的时候是假话。
+#[derive(Debug, Clone)]
+pub struct CallError {
+    pub degrade: Degrade,
+    pub reason: String,
+}
+
+impl CallError {
+    pub fn message(&self) -> &str {
+        &self.reason
+    }
+    fn gateway(d: Degrade) -> Self {
+        Self {
+            degrade: d,
+            reason: d.message().to_string(),
+        }
+    }
+    fn own(o: &OwnModel, d: Degrade, why: impl std::fmt::Display) -> Self {
+        Self {
+            degrade: d,
+            reason: format!("{}{why}", o.label()),
+        }
+    }
+}
+
+pub(crate) fn call_with_tools(
+    route: &Route,
     messages: &[serde_json::Value],
-    key: &str,
-) -> Result<serde_json::Value, Degrade> {
+) -> Result<serde_json::Value, CallError> {
     let body = serde_json::json!({
-        "model": gateway::DEFAULT_MODEL,
+        "model": route.model(),
         "messages": messages,
         "tools": tools_json(),
         "tool_choice": "auto",
@@ -605,81 +703,123 @@ pub(crate) fn call_gateway(
         // 1200 实测会出现「这一轮全花在思考上、content 是空的」
         "max_tokens": 2000,
     });
-    send(body, key, TIMEOUT)
+    send_route(route, body, TIMEOUT)
 }
 
 /// **不带工具表**的一次调用（I7 的复核员用）。
 ///
 /// 复核员只出结论、不动手，给它工具表有两个坏处：白白多几千 token 的输入，
 /// 以及给了它一条本不该有的动手通路。两条都不值得。
-pub(crate) fn call_gateway_plain(
+pub(crate) fn call_plain(
+    route: &Route,
     messages: &[serde_json::Value],
-    key: &str,
     timeout: std::time::Duration,
     max_tokens: u32,
-) -> Result<serde_json::Value, Degrade> {
+) -> Result<serde_json::Value, CallError> {
     let body = serde_json::json!({
-        "model": gateway::DEFAULT_MODEL,
+        "model": route.model(),
         "messages": messages,
         "max_tokens": max_tokens,
     });
-    send(body, key, timeout)
+    send_route(route, body, timeout)
 }
 
-/// 真去打网关。出口闸、状态码分类、降级判定都在这里，**只此一处**。
-fn send(
+/// 真去打模型。出口闸、状态码分类、降级判定都在这里，**只此一处**。
+fn send_route(
+    route: &Route,
     body: serde_json::Value,
-    key: &str,
     timeout: std::time::Duration,
-) -> Result<serde_json::Value, Degrade> {
+) -> Result<serde_json::Value, CallError> {
     // 出口闸：整个请求体序列化出来再扫一遍，带着 key 的形状就**不发**
     let text = body.to_string();
     if let Some(what) = probe::assert_no_secret(&text) {
         crate::lwarn!("诊断报文出口闸拦下了一次发送：{what}");
-        return Err(Degrade::GatewayError);
+        return Err(match route {
+            Route::Gateway(_) => CallError::gateway(Degrade::GatewayError),
+            Route::Own(o) => CallError::own(
+                o,
+                Degrade::GatewayError,
+                "的请求里出现了密钥形状的内容，为了安全没有发出去",
+            ),
+        });
     }
 
-    let auth = format!("Bearer {key}");
-    let resp = match crate::http::post_json(
-        CHAT_URL,
-        &[("Authorization", auth.as_str())],
-        &body,
-        timeout,
-    ) {
+    let auth = route.auth();
+    let mut headers: Vec<(&str, &str)> = Vec::new();
+    if let Some(a) = auth.as_deref() {
+        headers.push(("Authorization", a));
+    }
+    let resp = match crate::http::post_json(&route.chat_url(), &headers, &body, timeout) {
         Ok(r) => r,
         Err(e) => {
-            crate::lwarn!("AI 诊断：连不上网关 —— {}", e.msg);
             // ureq 把超时也报成请求失败，两者在文案上要分开
             let lower = e.msg.to_lowercase();
-            return Err(
-                if lower.contains("timed out") || lower.contains("timeout") {
-                    Degrade::Timeout
-                } else {
-                    Degrade::Offline
-                },
-            );
+            let d = if lower.contains("timed out") || lower.contains("timeout") {
+                Degrade::Timeout
+            } else {
+                Degrade::Offline
+            };
+            return Err(match route {
+                Route::Gateway(_) => {
+                    crate::lwarn!("AI 诊断：连不上网关 —— {}", e.msg);
+                    CallError::gateway(d)
+                }
+                Route::Own(o) => {
+                    crate::lwarn!("AI 诊断：连不上{} —— {}", o.label(), e.msg);
+                    CallError::own(o, d, format!("连不上：{}", e.msg))
+                }
+            });
         }
     };
 
     match resp.status {
         200 => {}
-        402 => return Err(Degrade::QuotaExhausted),
-        429 => return Err(Degrade::RateLimited),
+        402 => {
+            return Err(match route {
+                Route::Gateway(_) => CallError::gateway(Degrade::QuotaExhausted),
+                Route::Own(o) => {
+                    CallError::own(o, Degrade::QuotaExhausted, "说额度用完了（HTTP 402）")
+                }
+            })
+        }
+        429 => {
+            return Err(match route {
+                Route::Gateway(_) => CallError::gateway(Degrade::RateLimited),
+                Route::Own(o) => CallError::own(o, Degrade::RateLimited, "被限流了（HTTP 429）"),
+            })
+        }
         401 => {
-            crate::lwarn!("AI 诊断：网关不认这把 key（401）");
-            return Err(Degrade::GatewayError);
+            return Err(match route {
+                Route::Gateway(_) => {
+                    crate::lwarn!("AI 诊断：网关不认这把 key（401）");
+                    CallError::gateway(Degrade::GatewayError)
+                }
+                Route::Own(o) => {
+                    CallError::own(o, Degrade::GatewayError, "不认这把 key（HTTP 401）")
+                }
+            })
         }
         s => {
-            crate::lwarn!(
-                "AI 诊断：网关返回 HTTP {s} —— {}",
-                crate::redact::redact(resp.body.lines().next().unwrap_or(""))
-            );
-            return Err(Degrade::GatewayError);
+            let first = crate::redact::redact(resp.body.lines().next().unwrap_or(""));
+            return Err(match route {
+                Route::Gateway(_) => {
+                    crate::lwarn!("AI 诊断：网关返回 HTTP {s} —— {first}");
+                    CallError::gateway(Degrade::GatewayError)
+                }
+                Route::Own(o) => CallError::own(
+                    o,
+                    Degrade::GatewayError,
+                    format!("返回 HTTP {s} —— {first}"),
+                ),
+            });
         }
     }
-    resp.json().ok_or_else(|| {
-        crate::lwarn!("AI 诊断：网关回的不是 JSON");
-        Degrade::GatewayError
+    resp.json().ok_or_else(|| match route {
+        Route::Gateway(_) => {
+            crate::lwarn!("AI 诊断：网关回的不是 JSON");
+            CallError::gateway(Degrade::GatewayError)
+        }
+        Route::Own(o) => CallError::own(o, Degrade::GatewayError, "回的不是 JSON"),
     })
 }
 
@@ -711,7 +851,12 @@ mod tests {
         }
         // key 故意给一个假的：真发了请求就会是别的错误，这里必须是 RoundsExhausted
         assert_eq!(
-            step(&mut s, "hunt_tools_notarealkeynotarealkeynotarea1").unwrap_err(),
+            step(
+                &mut s,
+                &Route::Gateway("hunt_tools_notarealkeynotarealkeynotarea1".into())
+            )
+            .unwrap_err()
+            .degrade,
             Degrade::RoundsExhausted
         );
     }
@@ -1040,5 +1185,42 @@ mod tests {
             assert_eq!(c.id, "start_runtime");
             assert_eq!(c.args.get("app").map(String::as_str), Some(app));
         }
+    }
+
+    // ── 0.1.28：自带模型那条路 ─────────────────────────────────────────
+
+    fn own_model() -> OwnModel {
+        OwnModel {
+            base_url: "https://api.deepseek.com/v1/".into(),
+            model: "deepseek-chat".into(),
+            api_key: "sk-0123456789abcdef".into(),
+        }
+    }
+
+    #[test]
+    fn 自带模型的地址与鉴权拼对了() {
+        let r = Route::Own(own_model());
+        assert_eq!(r.chat_url(), "https://api.deepseek.com/v1/chat/completions");
+        assert_eq!(r.model(), "deepseek-chat");
+        assert_eq!(r.auth().as_deref(), Some("Bearer sk-0123456789abcdef"));
+        assert!(r.label().contains("你自己的模型"));
+        // 本机模型允许空 key，不发 Authorization
+        let local = Route::Own(OwnModel {
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            model: "qwen".into(),
+            api_key: String::new(),
+        });
+        assert_eq!(local.auth(), None);
+    }
+
+    /// 自带模型失败时写的是「你自己的模型（host）……」，不是「没有 hunter key」。
+    #[test]
+    fn 自带模型失败的原因是自己的模型而不是_hunter_key() {
+        let o = own_model();
+        let e = CallError::own(&o, Degrade::Offline, "连不上：连接被拒绝");
+        assert!(e.message().contains("你自己的模型"), "{}", e.message());
+        assert!(e.message().contains("api.deepseek.com"), "{}", e.message());
+        assert!(!e.message().contains("hunter key"), "{}", e.message());
+        assert_eq!(e.degrade, Degrade::Offline);
     }
 }

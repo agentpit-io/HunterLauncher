@@ -310,10 +310,20 @@ pub fn install_docker(p: &mut builtin::Progress) -> AppResult<Outcome> {
         ));
     }
     let mut failed: Vec<(Route, String)> = Vec::new();
-    for route in list {
+    let total = list.len();
+    for (i, route) in list.into_iter().enumerate() {
         if (p.cancel)() {
             return Err(AppError::new(Code::Unknown, "安装被取消了。".to_string()));
         }
+        // 每条路线的**开始**都要在日志与事件流里留一条（0.1.28）：
+        // 0.1.27 的失败现场里，三条路一条都没跑，用户只看到一句
+        // 「三条路都没能装起来」—— 事后连「到底跑没跑」都查不出来。
+        crate::linfo!(
+            "装容器运行时：第 {}/{} 条路「{}」开始",
+            i + 1,
+            total,
+            route.label()
+        );
         (p.say)(&route.intro());
         crate::assist::guard::audit(
             "install_runtime_route",
@@ -322,8 +332,25 @@ pub fn install_docker(p: &mut builtin::Progress) -> AppResult<Outcome> {
             Some(crate::assist::guard::Level::Sensitive),
             "开始这条路线",
         );
+        let t0 = Instant::now();
         match run_route(route, p) {
             Ok(message) => {
+                // 结束也要有一条 —— 成功的那条路线同样要能事后复盘
+                crate::linfo!(
+                    "装容器运行时：第 {}/{} 条路「{}」成功（{} 秒）：{}",
+                    i + 1,
+                    total,
+                    route.label(),
+                    t0.elapsed().as_secs(),
+                    message
+                );
+                (p.say)(&format!(
+                    "第 {}/{} 条路「{}」成功了：{}",
+                    i + 1,
+                    total,
+                    route.label(),
+                    message
+                ));
                 crate::assist::guard::audit(
                     "install_runtime_route",
                     &std::collections::BTreeMap::from([(
@@ -341,8 +368,22 @@ pub fn install_docker(p: &mut builtin::Progress) -> AppResult<Outcome> {
                 });
             }
             Err(e) => {
-                crate::lwarn!("{} 这条路没走通：{}", route.label(), e.msg);
-                (p.say)(&format!("{} 这条路没走通：{}", route.label(), e.msg));
+                crate::lwarn!(
+                    "装容器运行时：第 {}/{} 条路「{}」失败（{} 秒）：{}",
+                    i + 1,
+                    total,
+                    route.label(),
+                    t0.elapsed().as_secs(),
+                    e.msg
+                );
+                (p.say)(&format!(
+                    "第 {}/{} 条路「{}」没走通（{} 秒）：{}",
+                    i + 1,
+                    total,
+                    route.label(),
+                    t0.elapsed().as_secs(),
+                    e.msg
+                ));
                 crate::assist::guard::audit(
                     "install_runtime_route",
                     &std::collections::BTreeMap::from([(

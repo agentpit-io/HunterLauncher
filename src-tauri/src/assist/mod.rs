@@ -100,6 +100,14 @@ impl Degraded {
             message: d.message().to_string(),
         }
     }
+    /// 一次真实调用失败：`message` 用调用方给的人话（自带模型失败时是
+    /// 「你自己的模型（host）连不上：…」），不是笼统的静态文案。
+    fn from_call(e: &ai::CallError) -> Self {
+        Self {
+            reason: e.degrade,
+            message: e.reason.clone(),
+        }
+    }
 }
 
 /// 进程内的会话。用户确认动作发生在两轮之间，状态得存着。
@@ -262,7 +270,15 @@ fn diagnose_inner(
     // key 要带进来：向导途中它只在内存里（`.env` 还没写出来），
     // 不带的话界面右下角会写「还没填 key」—— 而用户上一步刚填过
     // （I4 场景 1 的界面截图上一眼就看出来了）
-    snapshot_with(g.as_ref().expect("刚写进去"), key.as_deref())
+    //
+    // 自带模型同理：只要模型页选好了「用自己的模型」，就不该显示「还没填 key」。
+    let has_own = {
+        let c = crate::config::LauncherConfig::load();
+        c.model.mode == "own"
+            && !c.model.base_url.trim().is_empty()
+            && !c.model.model.trim().is_empty()
+    };
+    snapshot_with(g.as_ref().expect("刚写进去"), key.as_deref(), has_own)
 }
 
 /// **现在可以接着往下装了吗**（I9 的 P0-3）。
@@ -302,7 +318,7 @@ pub fn can_resume_install() -> bool {
 /// 而这时候 `~/.hunter/app/.env` **还没写出来**（它是拉取那一步才生成的），
 /// key 只在 [`crate::flow::AppState`] 的内存里。只从 `.env` 读的话，
 /// 恰恰在这一层最需要它的时刻读不到（自审时撞到的）。
-pub fn ask(key: Option<String>) -> AppResult<AssistState> {
+pub fn ask(key: Option<String>, own: Option<ai::OwnModel>) -> AppResult<AssistState> {
     let mut g = lock()?;
     let live = g.as_mut().ok_or_else(|| {
         AppError::new(
@@ -315,18 +331,24 @@ pub fn ask(key: Option<String>) -> AppResult<AssistState> {
     let cfg = crate::config::LauncherConfig::load();
     if !cfg.assist.enabled {
         live.degraded = Some(Degraded::of(ai::Degrade::Disabled));
-        return snapshot_with(live, key.as_deref());
+        return snapshot_with(live, key.as_deref(), own.is_some());
     }
-    let Some(key) = usable_key(key) else {
+    // **有用户自己的模型就用自己的，没有才走官方网关 + hunter key**（0.1.28）。
+    let has_own = own.is_some();
+    let key_for_snapshot = key.clone();
+    let route = own
+        .map(ai::Route::Own)
+        .or_else(|| usable_key(key).map(ai::Route::Gateway));
+    let Some(route) = route else {
         live.degraded = Some(Degraded::of(ai::Degrade::NoKey));
-        return snapshot_with(live, None);
+        return snapshot_with(live, None, false);
     };
 
     if live.session.is_none() {
         live.session = Some(ai::start(&live.report));
     }
     let session = live.session.as_mut().expect("刚建好");
-    match ai::step(session, &key) {
+    match ai::step(session, &route) {
         Ok(t) => {
             crate::linfo!(
                 "诊断助手（AI 第 {} 轮）：自动执行 {} 个 · 待确认 {} 个 · 拒绝 {} 个 · token {}",
@@ -340,18 +362,25 @@ pub fn ask(key: Option<String>) -> AppResult<AssistState> {
             );
             live.degraded = None;
         }
-        Err(d) => {
-            crate::lwarn!("诊断助手退回规则层：{:?}", d);
-            live.degraded = Some(Degraded::of(d));
+        Err(e) => {
+            // 自带模型失败时，`message` 是「你自己的模型（host）连不上」这种人话，
+            // 不是笼统的「没有 hunter key」。
+            crate::lwarn!("诊断助手退回规则层：{:?} · {}", e.degrade, e.reason);
+            live.degraded = Some(Degraded::from_call(&e));
         }
     }
-    snapshot_with(live, Some(&key))
+    snapshot_with(live, key_for_snapshot.as_deref(), has_own)
 }
 
 /// 用户确认执行一个动作。执行 → 自动复验 → 带着新结果再问一轮。
 ///
 /// `next_round` 为真时顺手把下一轮也问了（界面上是一次点击的事）。
-pub fn confirm(action_id: &str, next_round: bool, key: Option<String>) -> AppResult<AssistState> {
+pub fn confirm(
+    action_id: &str,
+    next_round: bool,
+    key: Option<String>,
+    own: Option<ai::OwnModel>,
+) -> AppResult<AssistState> {
     {
         let mut g = lock()?;
         let live = g
@@ -364,10 +393,14 @@ pub fn confirm(action_id: &str, next_round: bool, key: Option<String>) -> AppRes
         ai::confirm(session, action_id)?;
     }
     if next_round {
-        return ask(key);
+        return ask(key, own);
     }
     let g = lock()?;
-    snapshot_with(g.as_ref().expect("上面刚用过"), key.as_deref())
+    snapshot_with(
+        g.as_ref().expect("上面刚用过"),
+        key.as_deref(),
+        own.is_some(),
+    )
 }
 
 /// 执行**规则层**给的动作（那条路不经过模型，所以也不需要会话）。
@@ -480,10 +513,16 @@ pub fn ask_resource(
             "AI 助手在设置里是关着的。打开它之后再点这里。".to_string(),
         ));
     }
-    let Some(key) = usable_key(st.hunter_key()) else {
+    // 有自带模型就用自己的，没有才走官方网关 + hunter key（0.1.28）。
+    let route = st
+        .own_model()
+        .map(ai::Route::Own)
+        .or_else(|| usable_key(st.hunter_key()).map(ai::Route::Gateway));
+    let Some(route) = route else {
         return Err(AppError::new(
             Code::KeyInvalid,
-            "没有可用的 hunter key，问不了 AI。上面那些数字与结论都是本机实测的，不受影响。"
+            "既没有 hunter key，也没有可用的自带模型配置，问不了 AI。\
+             上面那些数字与结论都是本机实测的，不受影响。"
                 .to_string(),
         ));
     };
@@ -505,8 +544,8 @@ pub fn ask_resource(
             alert.title, alert.id, alert.detail, body
         )}),
     ];
-    let resp = ai::call_gateway_plain(&msgs, &key, std::time::Duration::from_secs(45), 800)
-        .map_err(|d| AppError::new(Code::Unknown, format!("问不成 AI：{}", d.message())))?;
+    let resp = ai::call_plain(&route, &msgs, std::time::Duration::from_secs(45), 800)
+        .map_err(|e| AppError::new(Code::Unknown, format!("问不成 AI：{}", e.message())))?;
     let text = resp
         .get("choices")
         .and_then(|c| c.get(0))
@@ -555,7 +594,7 @@ fn usable_key(given: Option<String>) -> Option<String> {
     Some(k)
 }
 
-fn snapshot_with(live: &Live, key: Option<&str>) -> AppResult<AssistState> {
+fn snapshot_with(live: &Live, key: Option<&str>, has_own: bool) -> AppResult<AssistState> {
     let cfg = crate::config::LauncherConfig::load();
     let (turns, tokens, rounds, done) = match &live.session {
         Some(s) => (s.rounds.clone(), s.total_tokens, s.round_count(), s.done),
@@ -568,7 +607,9 @@ fn snapshot_with(live: &Live, key: Option<&str>) -> AppResult<AssistState> {
         .unwrap_or_default();
     Ok(AssistState {
         enabled: cfg.assist.enabled,
-        has_key: usable_key(key.map(str::to_string)).is_some(),
+        // 有自己的模型也算「能问 AI」—— 界面不该在用户明明配置过模型时
+        // 还显示「还没填 hunter key」。
+        has_key: has_own || usable_key(key.map(str::to_string)).is_some(),
         rule: live.rule.clone(),
         turns,
         pending,
@@ -606,7 +647,7 @@ mod tests {
     fn 没采过现场时问_ai_会如实报错而不是_panic() {
         let _g = crate::paths::test_home("assist-ask-no-report");
         reset().unwrap();
-        let e = ask(None).expect_err("没采过现场就该报错");
+        let e = ask(None, None).expect_err("没采过现场就该报错");
         assert!(e.msg.contains("还没有采过现场"), "{}", e.msg);
     }
 

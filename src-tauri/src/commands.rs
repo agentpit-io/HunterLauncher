@@ -2135,10 +2135,11 @@ pub fn upgrade_hunter(app: tauri::AppHandle, tag: String, registry: Option<Strin
             false,
         ));
         let mode = LauncherConfig::load().assist.mode();
-        let mut repairer = crate::upgrade_repair::UpgradeRepairer::new(
+        let mut repairer = crate::upgrade_repair::UpgradeRepairer::with_own_model(
             bus,
             mode,
             st.hunter_key(),
+            st.own_model(),
             st.cancel.clone(),
         );
         let h_pull = handle.clone();
@@ -2961,8 +2962,10 @@ pub async fn assist_ask(app: tauri::AppHandle) -> Result<crate::assist::AssistSt
     blocking(move || {
         // key 从 AppState 拿：I4 把「输入 key」挪到了「检测 Docker」前面，
         // 这时候 `.env` 还没写出来，key 只在内存里（见 assist::ask 的注释）
-        let k = state(&app).hunter_key();
-        crate::assist::ask(k)
+        let st = state(&app);
+        let k = st.hunter_key();
+        let own = st.own_model();
+        crate::assist::ask(k, own)
     })
     .await
 }
@@ -2975,8 +2978,10 @@ pub async fn assist_confirm(
     next_round: bool,
 ) -> Result<crate::assist::AssistState> {
     blocking(move || {
-        let k = state(&app).hunter_key();
-        let st = crate::assist::confirm(&action_id, next_round, k)?;
+        let app_state = state(&app);
+        let k = app_state.hunter_key();
+        let own = app_state.own_model();
+        let st = crate::assist::confirm(&action_id, next_round, k, own)?;
         maybe_resume_install(&app, &st);
         Ok(st)
     })
@@ -3461,10 +3466,11 @@ pub fn assist_auto_start(app: tauri::AppHandle, registry_id: Option<String>) -> 
             Box::new(TauriSink(handle.clone())),
             true,
         ));
-        let mut orch = crate::assist::auto::Orchestrator::new(
+        let mut orch = crate::assist::auto::Orchestrator::with_own_model(
             bus,
             cfg.assist.mode(),
             st.hunter_key(),
+            st.own_model(),
             st.cancel.clone(),
         );
         if let Ok(mut g) = auto_slot().lock() {
