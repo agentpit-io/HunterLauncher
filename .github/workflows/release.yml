@@ -135,7 +135,23 @@ jobs:
           echo "OK：dist/ 里没有演示数据"
 
       - name: cargo test
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+        shell: bash
+        run: |
+          # 失败时保留完整输出。日志接口要登录才能拿，公开 API 只能看到
+          # 「exit code 1」；下一步把失败用例名写成注解，谁都能查。
+          set -o pipefail
+          CARGO_TERM_COLOR=never cargo test --manifest-path src-tauri/Cargo.toml \
+            --locked --no-fail-fast 2>&1 | tee cargo-test.log
+
+      - name: 测试失败时把失败用例写进注解
+        if: failure()
+        shell: bash
+        run: |
+          [ -f cargo-test.log ] || exit 0
+          grep -aE "^(failures:|---- .* stdout ----|thread '.*' panicked|test .* FAILED|error\[|error:)" cargo-test.log \
+            | head -80 | while IFS= read -r line; do
+                echo "::error::$line"
+              done
 
       # ── 签名相关的 secrets（没有就整步跳过，红线 7）────────────────────
       - name: macOS 证书导入（没有证书就跳过）

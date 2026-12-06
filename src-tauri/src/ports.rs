@@ -824,12 +824,14 @@ mod tests {
 
     #[test]
     fn 真空闲的端口判为空闲() {
-        let tmp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = tmp.local_addr().unwrap().port();
-        drop(tmp);
-        let v = Survey::empty().verdict(port, &[]);
-        assert!(v.free, "刚释放的端口应该是空闲的：{}", v.human());
-        assert_eq!(v.human(), format!("{port} 空闲"));
+        // **不要用 bind(0) 再释放**：释放到探测之间，并行跑的别的测试完全可能
+        // 正好拿到同一个临时端口，Windows 的动态端口分配尤其爱复用刚释放的那个。
+        // 症状是「刚释放却判占用」，只在调度不巧时红。和上面 `被自己占着` 一样，
+        // 选一个不在任何平台动态端口范围里的端口，探测结果才是确定的。
+        const P: u16 = 29_124;
+        let v = Survey::empty().verdict(P, &[]);
+        assert!(v.free, "没人听的端口应该判空闲：{}", v.human());
+        assert_eq!(v.human(), format!("{P} 空闲"));
     }
 
     #[test]
