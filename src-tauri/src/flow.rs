@@ -299,7 +299,8 @@ pub(crate) fn resolve_model(
                 };
                 // 本机模型（Ollama / vLLM / LM Studio）不看 key，但上游把
                 // 「key 非空」当成 configured 的硬条件。空 key 时给一个明确占位值。
-                if out.api_key.trim().is_empty() {
+                // 云模型没有 key 就保持空 —— 给云端塞 `local-model` 只会换来一条 401。
+                if out.api_key.trim().is_empty() && config::is_local_model_base(&out.base_url) {
                     out.api_key = config::LOCAL_MODEL_KEY_PLACEHOLDER.to_string();
                 }
             }
@@ -2193,6 +2194,34 @@ mod tests {
         let (t, msg) = pick_install_tag("1.2.2", None);
         assert_eq!(t, "1.2.2");
         assert!(msg.unwrap().contains("查不到"));
+    }
+
+    #[test]
+    fn 本机空_key_写占位值_云模型保持空() {
+        let _h = crate::paths::test_home("flow-resolve-model-key");
+        let mut cfg = LauncherConfig::default();
+        cfg.model.mode = "own".into();
+        cfg.model.web_manage = false;
+
+        cfg.model.base_url = "http://localhost:11434/v1".into();
+        cfg.model.model = "deepseek-r1:7b".into();
+        let local = resolve_model(&cfg, "", "", false);
+        assert!(local.write_llm);
+        assert_eq!(local.api_key, config::LOCAL_MODEL_KEY_PLACEHOLDER);
+        assert_eq!(
+            local.base_url, "http://host.docker.internal:11434/v1",
+            "写进 .env 的必须是容器视角地址"
+        );
+
+        cfg.model.base_url = "https://api.deepseek.com/v1".into();
+        cfg.model.model = "deepseek-flash".into();
+        let cloud = resolve_model(&cfg, "", "", false);
+        assert!(cloud.write_llm);
+        assert!(
+            cloud.api_key.is_empty(),
+            "云模型没有 key 时不能塞本机占位值：{}",
+            cloud.api_key
+        );
     }
 
     #[test]
