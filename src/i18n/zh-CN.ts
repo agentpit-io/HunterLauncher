@@ -169,14 +169,14 @@ const zhCN = {
     // 一种都不问，全部自己按最佳方案办 —— 所以这一栏改成「它自己会怎么拿主意」
     askTitle: '这几种情况它自己拿主意，不会来问你',
     ask: [
-      '要装新软件 —— 按「最不打扰你」的顺序依次试：先装在 Hunter 自己文件夹里的那一套，不行再换官方安装包，还不行才走需要密码的那条',
+      '要装新软件 —— 先装只写 Hunter 自己文件夹的内置运行时；它没成时，只有你另外授权到三级，才会改用需要系统提权的安装方式',
       '你电脑上已经有另一套 Hunter —— 自动选「两套并存、换一组端口」，你原来那套一点都不动（想改成直接用已有那套，到设置里切换）',
       '这次的额度用完了 —— 不问你，改成只按固定规则继续装；真装不上就自动生成一份脱敏的诊断包',
     ],
     // I7 那一项默认勾选的勾；I8 把它覆盖的范围扩大到整条兜底链
     allowInstallTitle: '如果电脑上没有 Docker，允许启动器替你装一套',
     allowInstallBody:
-      '优先装在 Hunter 自己的文件夹 ~/.hunter/runtime 里，不改系统任何地方、不需要密码，设置页里点一下就能卸干净。这条路走不通时会依次改用 OrbStack 官方安装包、Homebrew —— 后两条会往系统目录里写文件，macOS 会弹出它自己的密码框，输一次开机密码就行（密码交给系统，启动器看不到也不会保存）。',
+      '优先装在 Hunter 自己的文件夹 ~/.hunter/runtime 里：只写这个目录、每个文件按清单里的 sha256/sha512 校验、不需要管理员密码，设置页里点一下就能卸干净。这条路没成时，需要系统提权的安装方式（OrbStack 官方安装包 / Homebrew）只有在你另外授权到三级、并且复核通过之后才会执行 —— 那一步会往系统目录里写文件，macOS 会弹出它自己的密码框，密码交给系统，启动器看不到也不会保存。',
     allowInstallOff: '不勾的话启动器不会装任何软件；这台电脑上没有 Docker 就装不了，它会如实告诉你卡在哪。',
     // I8：一次授权页上只剩这一个按钮。档位选择挪到了设置页
     startBtn: '开始安装',
@@ -882,7 +882,7 @@ const zhCN = {
       'Hunter 的六个服务跑在容器里，所以这台电脑上得有一套容器运行时。已经装了 OrbStack / Docker Desktop / Colima 的话，启动器直接用它，下面这两条都用不上。',
     routeBuiltin: '内置运行时（推荐，全程不用你点）',
     routeBuiltinHint:
-      '把 Colima + Lima + docker 客户端 + compose 装进 ~/.hunter/runtime，版本与校验和写死在程序里、下完逐个核对。不改系统任何地方、不需要管理员密码，不想要了下面点一下就能卸干净。',
+      '把 Colima + Lima + docker 客户端 + compose 装进 ~/.hunter/runtime，版本与校验和写死在程序里、下完逐个核对。只写这个目录、不需要管理员密码，不想要了下面点一下就能卸干净。',
     routeOrbstack: 'OrbStack 官方安装包（需要你点几下）',
     routeOrbstackHint:
       '从官方地址下 dmg、验苹果签名与公证之后装进「应用程序」。装得更快，但第一次打开 OrbStack 时，macOS 与它自己会弹欢迎页、可能还要你输一次管理员密码 —— 那是系统与 OrbStack 的交互，启动器不会替你点。另外：OrbStack 个人使用免费，商用需要另外授权。',
@@ -1291,6 +1291,25 @@ const zhCN = {
       `出口闸在要发出去的文字里扫到了敏感内容，已经挡住：${what}。这条路先不给「打开 GitHub」的按钮 —— 请把上面的诊断包手动整理后再贴。`,
     oneClickFeedback: '一键反馈',
     viewLogs: '查看日志',
+    // 0.1.29：错误页第一屏。主按钮就在第一张卡里，详情默认收起。
+    primaryInstall: '替我把 Docker 装好',
+    primaryInstalling: '正在装 Docker…',
+    primaryInstallRetry: '再试一次',
+    primaryRetry: '重试',
+    installHint: (components: number, missing: number, size: string) =>
+      `内置运行时 ${components} 个组件，还缺 ${missing} 个、合计 ${size} · 不用管理员密码 · 只写 Hunter 自己的文件夹`,
+    installAllReady: '内置运行时的组件都下好了，直接起虚拟机 · 不用管理员密码',
+    installHintNoNumbers: '装一套只放在 Hunter 自己文件夹里的运行时 · 不用管理员密码',
+    installNeedsPassword: '会弹一次系统授权框',
+    installUnsupported: '这个平台上启动器还不能替你装内置运行时',
+    installFailed: '没装上，原因看详情。',
+    installDone: '装好了，正在接着装 Hunter。',
+    installSublineIdle: '装的是内置运行时：不写系统目录，设置里可以一键卸载',
+    retrySubline: '再走一遍刚才失败的那一步',
+    detailsShow: '展开详情与诊断',
+    detailsHide: '收起详情与诊断',
+    detailsChecking: '正在检查现状…',
+    detailsSummary: (ready: number, total: number) => `${ready}/${total} 个服务就绪`,
     // I11 · U3：回托盘，不退出、不停容器
     close: '关闭',
     // I11 · U1：现状复查卡片
@@ -1305,7 +1324,7 @@ const zhCN = {
     nowHide: '收起证据',
     nowAutoHint: '这一块每 20 秒自己重查一次；查到一切正常会直接带你去运行面板',
     codes: {
-      E_DOCKER_MISSING: { title: '没有找到 Docker', hint: '启动器需要 Docker 才能部署 Hunter。装好之后回来重新检测。' },
+      E_DOCKER_MISSING: { title: '没有找到 Docker', hint: '装好 Docker 才能部署 Hunter，启动器可以替你来装。' },
       // I9：这两条原来写的是「请执行 sudo systemctl start docker」「执行 wsl --install」——
       // 正是 2026-09-21 22:10 那条原则要消灭的话。启动器自己会去启动它
       // （mac 上 open -a、Linux 上先直接试、不行走系统授权框），做不到才落到这一页，

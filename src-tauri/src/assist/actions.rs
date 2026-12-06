@@ -301,10 +301,26 @@ pub const ACTIONS: &[Spec] = &[
     // ── I7 动作表（设计文档 §五的最后两条） ─────────────────────────────
     Spec {
         id: "install_runtime",
-        level: Level::Sensitive,
-        title: "装一套容器运行时",
-        why: "这台机器上没有 Docker，没有它 Hunter 的六个服务一个都起不来",
-        desc: "替用户把 Docker 装好并启动。按顺序自动试三条路：①内置运行时（Colima + Lima + docker 客户端 + compose + 虚拟机镜像，               全部按写死的 sha256/sha512 校验，装在 ~/.hunter/runtime，不要管理员密码、可一键卸载）；               ②OrbStack 官方安装包（验苹果签名与公证后安装并打开）；③Homebrew（没有就先装 brew）再装 OrbStack。               前一条失败才走下一条，全部由启动器执行。本机已有 OrbStack / Docker Desktop 在跑时不会执行。没有参数。",
+        level: Level::Safe,
+        title: "装一套内置的容器运行时",
+        why: "这台机器上没有可用的 Docker，没有它 Hunter 的六个服务一个都起不来",
+        desc: "装一套只服务 Hunter 的内置运行时：Colima + Lima + docker 客户端 + compose + 虚拟机镜像，\
+               逐个文件按清单里写死的 sha256/sha512 校验，落地在启动器自己的运行时目录里。\
+               全程用户态，不写系统目录、不弹管理员密码框，设置里可以一键卸载。\
+               只装内置路线这一条；需要系统提权的那两条不在这里，内置路线失败之后才由 install_runtime_system 单独触发。\
+               本机已有可用的 Docker 在跑时不会执行。没有参数。",
+        params: &[],
+        user_only: false,
+    },
+    Spec {
+        id: "install_runtime_system",
+        level: Level::Elevated,
+        title: "用系统级安装再装一次 Docker",
+        why: "内置运行时那条路已经试过并且没成，只剩需要系统提权的两条路",
+        desc: "只在 install_runtime（内置路线）失败之后才允许规划。按顺序试：①OrbStack 官方安装包（验苹果签名与公证后安装并打开）；\
+               ②Homebrew（没有就先装 brew）再装 OrbStack。这两条都会写系统目录（/Applications 或 /usr/local），\
+               会弹 macOS 自己的系统授权框，所以它要用户授权到三级、并且复核通过才执行。\
+               本机已有 OrbStack / Docker Desktop 在跑时不会执行。没有参数。",
         params: &[],
         user_only: false,
     },
@@ -405,7 +421,7 @@ impl Spec {
     pub fn kind(&self) -> Kind {
         match self.level {
             Level::ReadOnly => Kind::ReadOnly,
-            Level::Safe | Level::Sensitive => Kind::Mutating,
+            Level::Safe | Level::Sensitive | Level::Elevated => Kind::Mutating,
         }
     }
 }
@@ -439,6 +455,7 @@ pub fn required_grant(id: &str, args: &BTreeMap<String, String>) -> guard::Grant
     match s.level {
         Level::ReadOnly => guard::Grant::Observe,
         Level::Safe | Level::Sensitive => guard::Grant::Local,
+        Level::Elevated => guard::Grant::Elevated,
     }
 }
 
@@ -450,15 +467,13 @@ pub fn required_grant(id: &str, args: &BTreeMap<String, String>) -> guard::Grant
 /// 同一个动作在别的 `app` 上（起 colima / 打开 OrbStack）是用户态的，仍是二级 ——
 /// 所以这里看参数，不只看 id。
 ///
-/// **`install_runtime` 不算三级**，尽管它的兜底链里那几段（装 Homebrew / OrbStack）
-/// 有可能弹框。理由：它要办的这件事是「装 Hunter 自己那套运行时」，默认那条内置路线
-/// 全程用户态、不要密码；链子里真要用到管理员权限的那一步会**当场**弹系统授权框，
-/// 用户点取消那一步就不做 —— 那不是一笔可以提前一揽子授予的权限。
-/// 三级留给「这件事的目的就是改系统」的那些动作。Windows 上启用 WSL2 /
-/// 装 Docker Desktop 的那几个（W-13/14）正是这一类，它们会以**新增动作**的形式
-/// 进来并声明三级（`PRIVILEGED_OPS` 那张表也在那时扩）。
+/// **`install_runtime` 不是三级**：0.1.29 起它只做内置路线，全程用户态、
+/// 只写启动器自己的运行时目录、不要密码。需要管理员权限的 OrbStack / Homebrew
+/// 已经拆到单独的动作 `install_runtime_system`（`Level::Elevated`），
+/// 那一件事的目的本身就是写系统目录。
 pub fn is_system_level_change(id: &str, args: &BTreeMap<String, String>) -> bool {
-    id == "start_runtime" && args.get("app").map(|s| s.trim()) == Some("systemd")
+    id == "install_runtime_system"
+        || (id == "start_runtime" && args.get("app").map(|s| s.trim()) == Some("systemd"))
 }
 
 /// 过程流里那一行「说人话」：这一步要哪一档授权（F-02）。
@@ -469,7 +484,7 @@ pub fn is_system_level_change(id: &str, args: &BTreeMap<String, String>) -> bool
 /// 这句话**只说授权这件事本身**，不去替动作概括「它动多大范围」——
 /// 那是 [`Plan::summary`] 的活，而它是**逐条动作**写出来的、比一句按档位套的
 /// 通用话准得多。在这里顺手概括一次，就会出现「二级 = 只动 Hunter 自己的目录」
-/// 这种对 `install_runtime` 并不成立的句子（它的兜底链会装 Homebrew / OrbStack）。
+/// 这种对 `install_runtime_system` 并不成立的句子（它会写 /Applications 或 /usr/local）。
 pub fn grant_line(call: &Call) -> Option<String> {
     let need = required_grant(&call.id, &call.args);
     if need < guard::Grant::Local {
@@ -753,37 +768,51 @@ pub fn plan(call: &Call) -> AppResult<Plan> {
         }
         // ── I7 ──────────────────────────────────────────────────────────
         "install_runtime" => {
-            // 展示与执行同一个来源：这里写的顺序就是 `chain::routes()` 的顺序
-            let routes = crate::runtime::chain::routes();
-            if routes.is_empty() {
+            // **只有内置路线**。数字来自清单与磁盘现状的同一份计算（`InstallFacts`），
+            // 侦察证据里写的是同一组数字，复核员对得上。
+            let facts = crate::runtime::chain::builtin_install_facts();
+            if !facts.available {
                 // I18 · P0-2：这句话按「装没装」两态走 —— 走到这里的**不一定**是没装
                 return Err(AppError::new(
                     Code::NotImplemented,
-                    crate::runtime::chain::platform_cannot_install(
-                        &crate::runtime::docker::detect(),
-                    ),
+                    facts.reason.unwrap_or_else(|| {
+                        crate::runtime::chain::platform_cannot_install(
+                            &crate::runtime::docker::detect(),
+                        )
+                    }),
                 ));
             }
-            let missing = crate::runtime::builtin::missing_items();
-            let bytes = crate::runtime::manifest::total_bytes(&missing);
-            p.summary = Some(if cfg!(windows) {
-                "自动下载并静默安装 Docker Desktop（约 500 MB）：自动限制虚拟化内存占用、跳过英文欢迎向导、默认安装到空间充裕的非系统盘；需要管理员权限时会弹一次 Windows 系统授权框。"
-                    .to_string()
-            } else {
-                format!(
-                    "按顺序自动试这几条路：{}。第一条要下 {}，装在 {} 里，不要管理员密码、可一键卸载；\
-                     前一条没走通才会走下一条，需要管理员权限的那一步会弹系统自己的密码框。",
-                    routes
-                        .iter()
-                        .enumerate()
-                        .map(|(i, r)| format!("{}·{}", i + 1, r.label()))
-                        .collect::<Vec<_>>()
-                        .join(" → "),
-                    crate::assist::probe::human_bytes(bytes),
-                    crate::redact::mask_home(&crate::paths::runtime_dir().to_string_lossy()),
-                )
-            });
+            p.summary = Some(crate::runtime::chain::describe_builtin_install(&facts));
             p.title = "替你把 Docker 装好".into();
+        }
+        "install_runtime_system" => {
+            // **前置条件**：内置路线已经试过并且没成。没试过就不许规划，
+            // 免得模型跳过那条零权限的路、直接去弹系统授权框。
+            if !crate::runtime::chain::builtin_failed_before() {
+                return Err(AppError::new(
+                    Code::NotImplemented,
+                    "内置运行时那条路还没试过、或者已经装好了 —— 先走内置路线；\
+                     只有它失败之后才允许用需要系统提权的方式。"
+                        .to_string(),
+                ));
+            }
+            let routes = crate::runtime::chain::system_routes();
+            if routes.is_empty() {
+                return Err(AppError::new(
+                    Code::NotImplemented,
+                    "这个平台上没有需要系统提权的安装路线。".to_string(),
+                ));
+            }
+            p.summary = Some(format!(
+                "内置运行时那条路没成，改试：{}。这一步会弹系统自己的密码框，\
+                 会写 /Applications 或 /usr/local；授权框上点取消，这一步就不做。",
+                routes
+                    .iter()
+                    .map(|r| r.label())
+                    .collect::<Vec<_>>()
+                    .join(" → ")
+            ));
+            p.title = "用系统级安装再装一次 Docker".into();
         }
         "start_builtin_runtime" => {
             let argv = crate::runtime::builtin::start_argv()?;
@@ -1146,6 +1175,7 @@ pub fn execute_as(
         }
         // ── I7 ──────────────────────────────────────────────────────────
         "install_runtime" => install_runtime_now()?,
+        "install_runtime_system" => install_runtime_system_now()?,
         "start_builtin_runtime" => {
             let mut noop = |_: &str| {};
             let mut nb = |_: u64, _: u64| {};
@@ -1302,6 +1332,27 @@ fn install_runtime_now() -> AppResult<String> {
         ));
     }
     Ok(s)
+}
+
+/// `install_runtime_system` 的真身：只走 OrbStack / Homebrew 那两条提权路线。
+///
+/// 前置条件（内置路线失败过）在 [`plan`] 与 [`crate::runtime::chain::install_system_docker`]
+/// 里各查一次 —— 换一个执行入口也不该绕过去。
+fn install_runtime_system_now() -> AppResult<String> {
+    let mut say = |s: &str| crate::linfo!("系统级安装容器运行时：{s}");
+    let mut nb = |_: u64, _: u64| {};
+    let no_cancel = || false;
+    let mut pr = crate::runtime::builtin::Progress {
+        say: &mut say,
+        bytes: &mut nb,
+        cancel: &no_cancel,
+    };
+    let out = crate::runtime::chain::install_system_docker(&mut pr)?;
+    Ok(format!(
+        "{}（走的是「{}」这条路）",
+        out.message,
+        out.route.label()
+    ))
 }
 
 /// 轮询 `docker version` 直到服务端起来。**不是 sleep 一个固定时长然后宣布成功**。
@@ -2112,7 +2163,11 @@ pub(crate) mod tests {
             crate::config::LauncherConfig::load().assist.grants,
             vec!["l1", "l2"]
         );
-        ensure_granted(&Call::new("install_runtime")).expect("默认就该能自动装自己那套运行时");
+        ensure_granted(&Call::new("install_runtime")).expect("默认就该能自动装内置运行时");
+        assert!(
+            ensure_granted(&Call::new("install_runtime_system")).is_err(),
+            "需要系统提权的安装方式默认不授权"
+        );
         assert!(
             ensure_granted(&Call::with("start_runtime", "app", "systemd")).is_err(),
             "要弹系统授权框的那一步默认不授权"
@@ -2172,8 +2227,13 @@ pub(crate) mod tests {
             "并且说清现在只到哪一档：{}",
             e.msg
         );
-        // 二级的另外几条**不受影响** —— 只有需要提权的那一条被挡
-        ensure_granted(&Call::new("install_runtime")).expect("装自己那套运行时是二级，照旧");
+        // 二级的另外几条**不受影响** —— 只有需要提权的那几条被挡
+        ensure_granted(&Call::new("install_runtime")).expect("装内置运行时是二级，照旧");
+        // 0.1.29 新增的系统级安装路线是三级，只授权二级时同样被挡
+        let sys = Call::new("install_runtime_system");
+        assert_eq!(required_grant(&sys.id, &sys.args), guard::Grant::Elevated);
+        let e = ensure_granted(&sys).expect_err("系统级安装是三级，二级授权不该放行");
+        assert!(e.msg.contains("三级"), "{}", e.msg);
     }
 
     /// 授权到三级之后，那一条放行；**但表外的动作照样在 `plan` 那一步就断**。
@@ -2233,6 +2293,11 @@ pub(crate) mod tests {
             required_grant("install_runtime", &BTreeMap::new()),
             guard::Grant::Local
         );
+        // 需要系统目录的那条是另一件事，记三级
+        assert_eq!(
+            required_grant("install_runtime_system", &BTreeMap::new()),
+            guard::Grant::Elevated
+        );
         // 同一个动作换一个 `app` 就换档 —— 判据看的是「这件事本身是不是改系统」，
         // 不是「有没有可能弹框」
         assert_eq!(
@@ -2249,6 +2314,53 @@ pub(crate) mod tests {
         );
     }
 
+    /// 0.1.29：`install_runtime` 只写内置路线，不再把 OrbStack / Homebrew
+    /// 混进同一个动作的文案里；系统级安装是单独的三级动作。
+    #[test]
+    fn 内置动作文案只写内置路线() {
+        let s = spec("install_runtime").expect("该在表里");
+        assert_eq!(s.level, Level::Safe);
+        for text in [s.title, s.why, s.desc] {
+            for bad in ["OrbStack", "Homebrew", "不改系统任何地方"] {
+                assert!(!text.contains(bad), "「{bad}」不该出现在内置动作里：{text}");
+            }
+        }
+        let sys = spec("install_runtime_system").expect("该在表里");
+        assert_eq!(sys.level, Level::Elevated);
+        assert!(
+            sys.desc.contains("/Applications") || sys.desc.contains("/usr/local"),
+            "要说清会写哪个系统目录：{}",
+            sys.desc
+        );
+    }
+
+    /// 提权路线的前置条件：**内置路线没失败过就不许规划。**
+    #[test]
+    fn 内置没失败时规划不出提权路线() {
+        let _h = crate::paths::test_home("plan-system-needs-builtin-fail");
+        crate::runtime::chain::clear_builtin_failed();
+        let e = plan(&Call::new("install_runtime_system"))
+            .expect_err("内置路线没失败过，不该规划提权路线");
+        assert!(e.msg.contains("内置运行时"), "{}", e.msg);
+        // 内置路线失败之后才允许；具体能不能装看平台
+        crate::runtime::chain::mark_builtin_failed("内置运行时：测试失败");
+        match plan(&Call::new("install_runtime_system")) {
+            Ok(p) => {
+                let s = p.summary.unwrap_or_default();
+                assert!(s.contains("密码框"), "{s}");
+                assert!(
+                    s.contains("/Applications") || s.contains("/usr/local"),
+                    "{s}"
+                );
+            }
+            Err(e) => {
+                // Linux 上没有可用的系统级安装路线 —— 如实说没有，不是崩了
+                assert!(cfg!(not(target_os = "macos")), "{}", e.msg);
+            }
+        }
+        crate::runtime::chain::clear_builtin_failed();
+    }
+
     /// 二级 / 三级的动作在过程流里各有一句人话，一级的没有（那是噪音）。
     #[test]
     fn 二级三级的动作在过程流里说人话() {
@@ -2260,6 +2372,9 @@ pub(crate) mod tests {
             grant_line(&Call::with("start_runtime", "app", "systemd")).expect("三级要说一句");
         assert!(three.contains("需要系统提权"), "{three}");
         assert!(three.contains("授权框"), "三级要讲清会弹框：{three}");
+        let sys = grant_line(&Call::new("install_runtime_system")).expect("系统级安装要说一句");
+        assert!(sys.contains("需要系统提权"), "{sys}");
+        assert!(sys.contains("授权框"), "{sys}");
 
         // 只看不改的不报备
         assert!(grant_line(&Call::new("docker_version")).is_none());
@@ -2274,11 +2389,15 @@ pub(crate) mod tests {
             ensure_granted(&Call::new("install_runtime"))
                 .unwrap_err()
                 .msg,
+            ensure_granted(&Call::new("install_runtime_system"))
+                .unwrap_err()
+                .msg,
             ensure_granted(&Call::with("start_runtime", "app", "systemd"))
                 .unwrap_err()
                 .msg,
         ];
         msgs.extend(grant_line(&Call::new("install_runtime")));
+        msgs.extend(grant_line(&Call::new("install_runtime_system")));
         msgs.extend(grant_line(&Call::with("start_runtime", "app", "systemd")));
         for m in msgs {
             assert!(!m.is_empty());

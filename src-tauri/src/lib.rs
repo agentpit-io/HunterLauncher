@@ -233,6 +233,9 @@ pub fn run() {
             commands::assist_confirm,
             commands::assist_rule_action,
             commands::assist_reset,
+            // 0.1.29 · 错误页一键装 Docker（不经模型）
+            commands::assist_install_runtime_info,
+            commands::assist_install_runtime,
             // I5 · AI 自动驾驶安装
             commands::assist_consent,
             commands::assist_auto_start,

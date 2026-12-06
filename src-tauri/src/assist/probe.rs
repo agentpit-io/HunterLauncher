@@ -119,6 +119,12 @@ pub struct Report {
     pub registry_prefix: String,
     pub hunter_tag: String,
 
+    /// **内置运行时的安装清单事实**（0.1.29）。
+    ///
+    /// 计划里写「几个组件、还缺多少、合计多大」时用的就是这一份；
+    /// 复核员拿它对照计划，能看出数字有没有出处。`runtime_dir` 已脱敏。
+    pub runtime_install: crate::runtime::chain::InstallFacts,
+
     /// **Hunter 自己那台虚拟机的 DNS 现状**（I10）。
     ///
     /// 只有内置运行时的虚拟机在跑的时候才有值 —— 别的情况这一项没有意义
@@ -221,6 +227,10 @@ pub fn collect(
     };
     let (engine_usable, engine_status) = crate::runtime::engine::summary();
 
+    // 与 `actions::plan` / 界面小字同一份计算；只把路径里的用户名换掉
+    let mut runtime_install = crate::runtime::chain::builtin_install_facts();
+    runtime_install.runtime_dir = clean(&runtime_install.runtime_dir);
+
     Report {
         launcher_version: env!("CARGO_PKG_VERSION").to_string(),
         os: std::env::consts::OS.to_string(),
@@ -255,6 +265,7 @@ pub fn collect(
         registry_id: cfg.hunter.registry_id.clone(),
         registry_prefix: cfg.hunter.registry_prefix.clone(),
         hunter_tag: cfg.hunter.tag.clone(),
+        runtime_install,
 
         // 只在内置运行时的虚拟机跑着的时候查 —— 别的情况这一项没有意义，
         // 而且查一次要起一个 `limactl shell` 子进程，不该每次诊断都白花
@@ -354,6 +365,28 @@ impl Report {
             self.docker_path.as_deref().unwrap_or("（一个都没找到）"),
             self.env_path
         ));
+        // 内置运行时的清单事实。**计划里出现的组件数 / 体积必须能在这里对上**。
+        let ri = &self.runtime_install;
+        s.push_str("\n## 内置运行时安装清单（现场算出来的）\n");
+        s.push_str(&format!(
+            "可安装: {}；平台清单条目: {} 个；还缺: {} 个（{}）；还缺: {}；整份清单: {}；落地目录: {}；要管理员密码: {}\n",
+            if ri.available { "是" } else { "否" },
+            ri.components,
+            ri.missing_components.len(),
+            if ri.missing_components.is_empty() {
+                "没有缺的".to_string()
+            } else {
+                ri.missing_components.join("、")
+            },
+            human_bytes(ri.missing_bytes),
+            human_bytes(ri.total_bytes),
+            ri.runtime_dir,
+            if ri.needs_password { "是" } else { "否" },
+        ));
+        if let Some(reason) = &ri.reason {
+            s.push_str(&format!("不能装的原因: {reason}\n"));
+        }
+
         s.push_str("\n## 按顺序探过的位置\n");
         for l in &self.probe_lines {
             s.push_str(l);
@@ -823,6 +856,7 @@ mod tests {
                 status: None,
                 output: clean(&format!("Authorization: Bearer {FAKE}")),
             }],
+            runtime_install: crate::runtime::chain::builtin_install_facts(),
             vm_dns: None,
             log_tail: vec![clean(&format!("校验 key {FAKE} 通过"))],
         };
@@ -877,6 +911,36 @@ mod tests {
         assert_eq!(human_bytes(3 * 1024 * 1024 * 1024), "3.0 GB");
     }
 
+    /// 0.1.29：侦察证据里的组件数 / 体积必须和 manifest 的真实计算是同一组数字，
+    /// 让人（和复核员）能在计划文案里对上出处。
+    #[test]
+    fn 证据里的清单数字与_manifest_计算一致() {
+        let r = collect(Some("E_DOCKER_MISSING"), Some("测试"), Some("docker"));
+        let f = &r.runtime_install;
+        let items = crate::runtime::manifest::for_host();
+        let missing = crate::runtime::builtin::missing_items();
+        assert_eq!(f.components, items.len());
+        assert_eq!(f.missing_components.len(), missing.len());
+        assert_eq!(
+            f.missing_bytes,
+            crate::runtime::manifest::total_bytes(&missing)
+        );
+        assert_eq!(f.total_bytes, crate::runtime::manifest::total_bytes(&items));
+        let p = r.to_prompt();
+        assert!(
+            p.contains(&format!("平台清单条目: {} 个", f.components)),
+            "证据里没写组件数：{p}"
+        );
+        assert!(
+            p.contains(&human_bytes(f.missing_bytes)),
+            "证据里没写还缺多少：{p}"
+        );
+        assert!(
+            p.contains(&human_bytes(f.total_bytes)),
+            "证据里没写整份清单多大：{p}"
+        );
+    }
+
     /// 这台机器上能跑的真实采集：只确认它**不 panic**、能产出非空报文、且过得了出口闸。
     #[test]
     fn 真采一份也要过出口闸() {
@@ -916,6 +980,7 @@ mod tests {
             registry_prefix: String::new(),
             hunter_tag: String::new(),
             commands: Vec::new(),
+            runtime_install: crate::runtime::chain::builtin_install_facts(),
             vm_dns: None,
             log_tail: Vec::new(),
         }

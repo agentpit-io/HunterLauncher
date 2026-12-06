@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -3028,7 +3029,13 @@ pub async fn assist_rule_action(
 /// 到头之后**如实停下**：如实写进日志，界面停在失败页 —— 那时候
 /// 「反复自动重试」已经证明没用了，继续转只是把问题藏起来。
 fn maybe_resume_install(app: &tauri::AppHandle, st: &crate::assist::AssistState) {
-    if !st.can_resume_install {
+    maybe_resume_if(app, st.can_resume_install);
+}
+
+/// [`maybe_resume_install`] 的判据分离版：一键装 Docker 那条路没有 `AssistState`，
+/// 但同样需要在装完之后接着装 Hunter。
+fn maybe_resume_if(app: &tauri::AppHandle, can_resume: bool) {
+    if !can_resume {
         return;
     }
     // **没授权过就不开跑。** 按现在的向导路线走不到这里（授权页在 Docker 那一关
@@ -3072,6 +3079,76 @@ fn auto_resumes() -> &'static std::sync::atomic::AtomicUsize {
 #[tauri::command]
 pub async fn assist_reset() -> Result<()> {
     blocking(crate::assist::reset).await
+}
+
+/// 错误页第一屏那行小字要的事实：**全部来自清单与磁盘现状**，一个数字都不编。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeInstallInfo {
+    pub available: bool,
+    pub reason: Option<String>,
+    pub components: usize,
+    pub missing: usize,
+    pub missing_bytes: u64,
+    pub missing_human: String,
+    pub total_bytes: u64,
+    pub runtime_dir: String,
+    pub needs_password: bool,
+}
+
+#[tauri::command]
+pub fn assist_install_runtime_info() -> Result<RuntimeInstallInfo> {
+    let f = crate::runtime::chain::builtin_install_facts();
+    Ok(RuntimeInstallInfo {
+        available: f.available,
+        reason: f
+            .reason
+            .map(|r| crate::redact::mask_home(&crate::redact::redact(&r))),
+        components: f.components,
+        missing: f.missing_components.len(),
+        missing_bytes: f.missing_bytes,
+        missing_human: crate::assist::probe::human_bytes(f.missing_bytes),
+        total_bytes: f.total_bytes,
+        runtime_dir: crate::redact::mask_home(&f.runtime_dir),
+        needs_password: f.needs_password,
+    })
+}
+
+/// **「替我把 Docker 装好」点一下就走**（0.1.29）。
+///
+/// 计划并执行 `install_runtime` 的内置路线，**不经过模型、不花 token**；
+/// 点按钮就是用户确认。进度走 `assist://event`，装完如果 docker 已经可用、
+/// 而这一套 Hunter 还没装完，就调 `maybe_resume_install` 接着装。
+#[tauri::command]
+pub async fn assist_install_runtime(app: tauri::AppHandle) -> Result<String> {
+    let handle = app.clone();
+    blocking(move || {
+        {
+            let st = handle.state::<AppState>();
+            if st.busy.swap(true, Ordering::SeqCst) {
+                return Err(AppError::new(
+                    Code::Unknown,
+                    "已经有一次安装在进行中，等它跑完再试。".to_string(),
+                ));
+            }
+            st.cancel.store(false, Ordering::SeqCst);
+        }
+        let bus = Arc::new(crate::assist::events::Bus::new(
+            Box::new(TauriSink(handle.clone())),
+            true,
+        ));
+        let cancel = handle.state::<AppState>().cancel.clone();
+        let r = crate::assist::direct::install_builtin_runtime(&bus, cancel);
+        handle
+            .state::<AppState>()
+            .busy
+            .store(false, Ordering::SeqCst);
+        if r.is_ok() {
+            maybe_resume_if(&handle, crate::assist::can_resume_install());
+        }
+        r
+    })
+    .await
 }
 
 // ── I5 · AI 自动驾驶安装（设计文档 §二～八） ──────────────────────────────

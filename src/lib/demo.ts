@@ -63,6 +63,7 @@ import type {
   ScheduleStatus,
   UninstallPlan,
   HwReport,
+  RuntimeInstallInfo,
 } from './types'
 
 /** 构建产物里能被 grep 到的标记，CI 用它确认发布包里没有演示数据。 */
@@ -73,7 +74,7 @@ export const DEMO_MARKER = 'HUNTER_DEMO_DATA_MARKER'
  * I8 之前它一直停在 `0.1.0`，于是每一轮的截图右上角都写着「启动器 v0.1.0」，
  * 看图的人分不清那是哪一版的界面（I8 截图时才发现）。
  */
-export const DEMO_LAUNCHER_VERSION = '0.1.27'
+export const DEMO_LAUNCHER_VERSION = '0.1.29'
 export const DEMO_HUNTER_TAG = '1.1.0'
 export const DEMO_LATEST_TAG = '1.2.0'
 export const DEMO_REGISTRY = 'ghcr.io/agentpit-io'
@@ -1092,6 +1093,19 @@ export const demoBackupScheduleBroken: BackupSettings = {
  * AI 那一层在演示模式下一律显示「设置里关着」的降级态：真去问网关要花用户的额度，
  * 而编一段模型回复放进演示数据就是在假装一个能力（红线 1）。
  */
+/** 错误页第一屏小字用的演示事实（数字与真实清单同源，但演示构建不装东西）。 */
+export const demoRuntimeInstallInfo: RuntimeInstallInfo = {
+  available: true,
+  reason: null,
+  components: 5,
+  missing: 5,
+  missingBytes: 453_243_466,
+  missingHuman: '432.2 MB',
+  totalBytes: 453_243_466,
+  runtimeDir: '~/.hunter/runtime',
+  needsPassword: false,
+}
+
 export const demoAssist: AssistState = {
   enabled: true,
   hasKey: true,
@@ -1359,7 +1373,7 @@ export const demoAutoReview: AssistAutoSnapshot = {
       status: 'ok',
       title: '找到原因',
       detail:
-        '这台机器上一个 Docker 都没有（内置清单里 14 个位置全找过了）。装一套完全放在 ~/.hunter/runtime 里的运行时：4 个组件、合计 94.9 MiB，不要管理员密码、不改系统任何地方、设置里可一键卸载。',
+        '这台机器上一个可用的 Docker 都没有（按现场证据里列出的全部位置找过了）。装一套只放在 ~/.hunter/runtime 里的内置运行时：5 个组件、每个文件按清单校验，不要管理员密码，设置里可以一键卸载。',
       at: '2026-09-21 18:20:03',
     },
     {

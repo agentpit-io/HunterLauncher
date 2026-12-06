@@ -41,6 +41,12 @@ pub enum Level {
     Safe,
     /// 会影响这台机器上别的东西。**`auto` 档下也要先问用户**
     Sensitive,
+    /// **要靠系统提权才做得了**（会弹系统自己的授权框，会写系统目录）。
+    ///
+    /// 这一级和 `Sensitive` 是两件事：`Sensitive` 说的是「影响面大」，
+    /// 这一级说的是「必须提权」。`install_runtime_system`（OrbStack / Homebrew）
+    /// 落在这一级 —— 它要写 `/Applications` 或 `/usr/local`，复核员也要再看一眼。
+    Elevated,
 }
 
 impl Level {
@@ -49,6 +55,7 @@ impl Level {
             Level::ReadOnly => "只读",
             Level::Safe => "安全（只动 Hunter 自己的东西）",
             Level::Sensitive => "需要你同意",
+            Level::Elevated => "需要系统提权",
         }
     }
 }
@@ -265,6 +272,9 @@ impl Mode {
     pub fn needs_confirm(self, level: Level) -> bool {
         match (self, level) {
             (_, Level::ReadOnly) => false,
+            // **要系统提权的动作永远要用户在场**：授权到三级只是「允许它问」，
+            // 不等于「连问都不问就写系统目录」。全自动档也不例外。
+            (_, Level::Elevated) => true,
             // 全自动：守卫 + 复核员两道门过了就执行，不再等用户
             (Mode::Auto, _) => false,
             (Mode::Confirm, _) => true,
@@ -1809,8 +1819,12 @@ mod tests {
         for lv in [Level::ReadOnly, Level::Safe, Level::Sensitive] {
             assert!(!Mode::Auto.needs_confirm(lv), "全自动档不该问 {lv:?}");
         }
-        for m in [Mode::Confirm, Mode::Off] {
+        for m in [Mode::Auto, Mode::Confirm, Mode::Off] {
             assert!(!m.needs_confirm(Level::ReadOnly), "{m:?} 不该问只读动作");
+            // **提权动作例外**：授权到三级不等于可以不问就写系统目录
+            assert!(m.needs_confirm(Level::Elevated), "{m:?} 要问提权动作");
+        }
+        for m in [Mode::Confirm, Mode::Off] {
             assert!(m.needs_confirm(Level::Safe), "{m:?}");
             assert!(m.needs_confirm(Level::Sensitive), "{m:?}");
         }

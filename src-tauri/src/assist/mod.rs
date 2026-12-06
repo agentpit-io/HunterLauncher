@@ -25,6 +25,7 @@
 pub mod actions;
 pub mod ai;
 pub mod auto;
+pub mod direct;
 pub mod events;
 pub mod guard;
 pub mod probe;

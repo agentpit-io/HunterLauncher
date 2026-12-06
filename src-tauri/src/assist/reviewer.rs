@@ -100,7 +100,9 @@ impl Verdict {
 pub fn needs_review(calls: &[Call]) -> bool {
     calls.iter().any(|c| {
         actions::spec(&c.id)
-            .map(|s| s.level == Level::Sensitive)
+            // `Sensitive` 与 `Elevated` 都要复核：后者会写系统目录、弹授权框，
+            // 更需要另一个模型看一眼。
+            .map(|s| s.level >= Level::Sensitive)
             .unwrap_or(false)
     })
 }
@@ -371,10 +373,8 @@ mod tests {
             Call::new("check_ports"),
             Call::new("compose_down_own")
         ]));
-        assert!(needs_review(&[
-            Call::new("remap_ports"),
-            Call::new("install_runtime")
-        ]));
+        assert!(!needs_review(&[Call::new("install_runtime")]));
+        assert!(needs_review(&[Call::new("install_runtime_system")]));
         assert!(needs_review(&[Call::new("reuse_existing_hunter")]));
         // 表外的动作不触发复核（它在 plan 那一步就会被拒）
         assert!(!needs_review(&[Call::new("rm_rf_everything")]));
@@ -473,10 +473,10 @@ mod tests {
         assert!(v.approve);
         // 守卫仍然拒绝 —— 这一道和模型说什么毫无关系
         assert!(actions::plan(&Call::new("rm_user_documents")).is_err());
-        // I8：全自动档下 Sensitive 不再等用户点 —— 把关的是守卫与复核员这两道。
+        // 0.1.29：`install_runtime` 只做内置路线，降到 `Safe`；
         // 「逐步确认」档仍然要用户确认（设置页里给高级用户留的那一档）。
         let sp = actions::spec("install_runtime").expect("表里有");
-        assert_eq!(sp.level, Level::Sensitive);
+        assert_eq!(sp.level, Level::Safe);
         assert!(
             !super::super::guard::Mode::Auto.needs_confirm(sp.level),
             "全自动档不该再问"
@@ -485,6 +485,10 @@ mod tests {
             super::super::guard::Mode::Confirm.needs_confirm(sp.level),
             "逐步确认档仍要问"
         );
+        // 提权那条无论哪一档都要用户在场
+        let sys = actions::spec("install_runtime_system").expect("表里有");
+        assert_eq!(sys.level, Level::Elevated);
+        assert!(super::super::guard::Mode::Auto.needs_confirm(sys.level));
     }
 
     #[test]

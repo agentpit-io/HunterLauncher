@@ -577,6 +577,7 @@ pub fn tools_json() -> serde_json::Value {
                             crate::assist::guard::Level::ReadOnly => "只读，会自动执行",
                             crate::assist::guard::Level::Safe => "只动 Hunter 自己的东西，自动驾驶档下会自动执行",
                             crate::assist::guard::Level::Sensitive => "会影响这台机器上别的东西，任何档位下都要用户先同意",
+                            crate::assist::guard::Level::Elevated => "要系统提权、会写系统目录，必须用户授权到三级并复核通过",
                         },
                         a.desc
                     ),

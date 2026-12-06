@@ -72,6 +72,7 @@ import type {
   QuitGuard,
   Preflight,
   HwReport,
+  RuntimeInstallInfo,
 } from './types'
 import * as demo from './demo'
 
@@ -837,6 +838,26 @@ export async function assistConfirm(actionId: string, nextRound = true): Promise
 export async function assistRuleAction(actionId: string): Promise<AssistState> {
   if (DEMO) return demo.demoAssist
   return call<AssistState>('assist_rule_action', { actionId })
+}
+
+/** 错误页第一屏的小字：内置运行时要下多少、缺几个、要不要密码（全部是真实计算）。 */
+export async function assistInstallRuntimeInfo(): Promise<RuntimeInstallInfo> {
+  if (DEMO) return demo.demoRuntimeInstallInfo
+  return call<RuntimeInstallInfo>('assist_install_runtime_info')
+}
+
+/**
+ * **「替我把 Docker 装好」点一下就走**（0.1.29）。
+ *
+ * 不经过模型、不花 token；过程走 `assist://event`，装完由 Rust 侧接着装 Hunter
+ * 并发 `assist://resume`。返回成功那一句人话。
+ */
+export async function assistInstallRuntime(): Promise<string> {
+  if (DEMO) {
+    await new Promise((r) => setTimeout(r, 1200))
+    return '内置运行时已经装好，docker 可以用了'
+  }
+  return call<string>('assist_install_runtime')
 }
 
 export async function assistReset(): Promise<void> {

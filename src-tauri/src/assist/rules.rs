@@ -196,9 +196,9 @@ fn builtin_runtime_down(r: &Report) -> Option<Suggestion> {
         (
             Call::new("install_runtime"),
             format!(
-                "上一次安装没有装完：Hunter 自己那套运行时还缺几个文件。\n\
+                "上一次安装没有装完：Hunter 自己那套内置运行时还缺几个文件。\n\
                  这不是你电脑上的 Docker —— 它是启动器自己下到 {rt} 里的一套，\
-                 只服务 Hunter，不改你系统里的任何东西。\n\
+                 只写这个目录，每个文件按清单里的 sha256/sha512 校验，设置里可以一键卸载。\n\
                  把缺的那几个补齐再起虚拟机就行；已经下好并校验过的文件一个字节都不会重下。\n\
                  （判据：{}）",
                 a.evidence
@@ -383,6 +383,17 @@ fn docker_missing(r: &Report) -> Option<Suggestion> {
         detail.push('\n');
     }
     detail.push_str(&format!("\n本进程拿到的 PATH：{}\n", r.env_path));
+    // 内置运行时的清单事实：和计划、界面小字、侦察证据是同一份计算
+    let f = &r.runtime_install;
+    if f.available && f.components > 0 {
+        detail.push_str(&format!(
+            "\n内置运行时清单：这台机器要 {} 个组件，现在还缺 {} 个、合计 {}，\
+             每个文件按清单里的 sha256/sha512 校验。\n",
+            f.components,
+            f.missing_components.len(),
+            human_bytes(f.missing_bytes)
+        ));
+    }
 
     // 装了某个运行时但 docker 命令仍然找不到：多半是 CLI 没装进来
     let installed_app = r.apps.iter().find(|a| a.installed == Some(true));
@@ -662,6 +673,7 @@ mod tests {
             registry_prefix: "ghcr.io/agentpit-io".into(),
             hunter_tag: "1.2.0".into(),
             commands: Vec::new(),
+            runtime_install: crate::runtime::chain::builtin_install_facts(),
             vm_dns: None,
             log_tail: Vec::new(),
         }

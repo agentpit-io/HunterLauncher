@@ -888,6 +888,24 @@ export interface AssistAutoRan {
   text: string
 }
 
+/**
+ * 「替我把 Docker 装好」第一屏那行小字要的事实（0.1.29）。
+ *
+ * **每个数字都由 Rust 侧从 manifest 与磁盘现状算出来**，前端不拼、不猜。
+ */
+export interface RuntimeInstallInfo {
+  available: boolean
+  /** 不能装时的一句话原因 */
+  reason: string | null
+  components: number
+  missing: number
+  missingBytes: number
+  missingHuman: string
+  totalBytes: number
+  runtimeDir: string
+  needsPassword: boolean
+}
+
 /** 「查看本机将要发送的数据」。lines 就是 queue.jsonl 的原文。 */
 export interface TelemetryView {
   enabled: boolean

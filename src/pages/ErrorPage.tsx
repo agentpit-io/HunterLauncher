@@ -1,15 +1,18 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { AssistPanel } from '../components/AssistPanel'
 import { Button } from '../components/Button'
 import { Card } from '../components/Card'
+import { ErrorFirstScreen } from '../components/ErrorFirstScreen'
 import { AlertTriangle, CheckCircle, Spinner } from '../components/Icons'
 import { Modal } from '../components/Modal'
 import { OfflineImport } from '../components/OfflineImport'
 import { UploadLogs } from '../components/UploadLogs'
 import { PlainLayout } from '../components/WizardLayout'
+import { errorPrimary, errorText, runInstallOnce } from '../lib/errorInstall'
+import type { InstallState } from '../lib/errorInstall'
 import * as ipc from '../lib/ipc'
 import { useSelfCheck } from '../lib/useSelfCheck'
-import type { OneClickFeedback, SelfCheckReview } from '../lib/types'
+import type { OneClickFeedback, RuntimeInstallInfo, SelfCheckReview } from '../lib/types'
 import { useStore } from '../state/context'
 import type { ErrorCode } from '../state/machine'
 
@@ -31,6 +34,13 @@ export function ErrorPage() {
   const { t, state, send, setOverlay, setNotice } = useStore()
   const check = useSelfCheck(state.name === 'Error')
   const review = check.review
+  const [detailsOpen, setDetailsOpen] = useState(false)
+  const [installInfo, setInstallInfo] = useState<RuntimeInstallInfo | null>(null)
+  const [installState, setInstallState] = useState<InstallState>('idle')
+  const [installErr, setInstallErr] = useState<string | null>(null)
+  const [progress, setProgress] = useState('')
+  const installBusy = useRef(false)
+  const errorCode = state.name === 'Error' ? state.code : null
 
   // **已经在正常跑了就别把人留在这一页。**
   // 判据是后端实测的「六个服务全就绪 + 本机网页真的应答」，不是我们猜的。
@@ -42,28 +52,90 @@ export function ErrorPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [review?.posture, review?.headline])
 
+  // 第一屏那行小字：只有「没有 Docker」才需要这份事实，别为别的错误码多打一次 IPC
+  useEffect(() => {
+    if (errorCode !== 'E_DOCKER_MISSING') return
+    let alive = true
+    void ipc
+      .assistInstallRuntimeInfo()
+      .then((v) => {
+        if (alive) setInstallInfo(v)
+      })
+      .catch(() => {
+        // 拿不到事实就不写数字 —— 宁可不显示，也不编一个
+      })
+    return () => {
+      alive = false
+    }
+  }, [errorCode])
+
+  // 装的时候把 `assist://event` 上的真实进度摆到按钮旁边
+  useEffect(() => {
+    if (installState !== 'running') return
+    let un: (() => void) | undefined
+    let alive = true
+    void ipc
+      .onAssistEvent((e) => {
+        if (!alive) return
+        setProgress(e.detail ? `${e.title} · ${e.detail}` : e.title)
+      })
+      .then((f) => {
+        un = f
+      })
+    return () => {
+      alive = false
+      un?.()
+    }
+  }, [installState])
+
   if (state.name !== 'Error') return null
 
   const code = state.code as ErrorCode
   const info = t.error.codes[code] ?? t.error.codes.E_UNKNOWN
+  const primary = errorPrimary(code, t, installInfo, installState)
   // 容器全绿（哪怕网页那一下没探成）就说明这台机器上没有异常 ——
   // 这时候用户要的是「关掉它」，不是「再装一遍」
   const nothingWrong = !!review && review.ready === review.total && review.missing.length === 0
+
+  function runPrimary() {
+    if (primary.kind === 'retry') {
+      send({ type: 'RETRY' })
+      return
+    }
+    void runInstallOnce(installBusy, {
+      install: ipc.assistInstallRuntime,
+      onStart: () => {
+        setInstallState('running')
+        setInstallErr(null)
+        setProgress('')
+      },
+      onDone: (message) => {
+        setInstallState('done')
+        setNotice(message)
+        check.refresh()
+      },
+      onError: (e) => {
+        setInstallState('failed')
+        setInstallErr(errorText(e))
+      },
+    })
+  }
+
+  const summary = review
+    ? t.error.detailsSummary(review.ready, review.total)
+    : t.error.detailsChecking
 
   return (
     <PlainLayout
       title={t.error.title}
       footer={
         <>
-          <Button size="sm" onClick={() => setOverlay('logs')}>
-            {t.error.viewLogs}
-          </Button>
+          <div />
           <div className="flex gap-[10px]">
             <Button size="sm" onClick={() => send({ type: 'BACK' })}>
               {t.common.back}
             </Button>
-            {/* I11 · U3：关闭 = 回托盘。不退出进程、不动正在跑的服务。
-                复查说没异常时它是主按钮 —— 那种情形下「重试」是错的那个选择。 */}
+            {/* I11 · U3：关闭 = 回托盘。不退出进程、不动正在跑的服务。 */}
             <Button
               size="sm"
               variant={nothingWrong ? 'primary' : 'secondary'}
@@ -72,67 +144,65 @@ export function ErrorPage() {
             >
               {t.error.close}
             </Button>
-            <Button
-              size="sm"
-              variant={nothingWrong ? 'secondary' : 'primary'}
-              data-testid="error-retry"
-              onClick={() => send({ type: 'RETRY' })}
-            >
-              {t.common.retry}
-            </Button>
           </div>
         </>
       }
     >
-      <Card className="max-w-[820px]">
-        <div className="flex items-start gap-3">
-          <AlertTriangle size={20} className="mt-[3px] shrink-0 text-danger" />
-          <div className="min-w-0">
-            <div className="text-2xl font-medium leading-tight text-ink">{info.title}</div>
-            <p className="mt-[12px] text-md leading-[1.55] text-body">{info.hint}</p>
+      <ErrorFirstScreen
+        title={info.title}
+        hint={primary.hint ?? info.hint}
+        primaryLabel={primary.label}
+        primaryTestId={primary.testId}
+        primaryBusy={installState === 'running'}
+        primaryDisabled={primary.disabled}
+        onPrimary={runPrimary}
+        subline={installState === 'running' && progress ? progress : primary.subline}
+        detailsOpen={detailsOpen}
+        onToggleDetails={() => setDetailsOpen((v) => !v)}
+        detailsLabel={detailsOpen ? t.error.detailsHide : t.error.detailsShow}
+        detailsSummary={summary}
+      >
+        {/* 以下内容**只在展开后渲染**：默认不挂 AI 面板，也就不会先花两轮模型
+            才让用户看到「替我把 Docker 装好」。 */}
+        <div className="flex flex-col gap-[16px]">
+          <div className="flex flex-col gap-[8px]">
+            <KV label={t.error.codeLabel} value={code} />
+            {state.detail && <KV label={t.error.detailLabel} value={state.detail} />}
+            {installErr && <KV label={t.error.detailLabel} value={installErr} />}
+            {installInfo && !installInfo.available && installInfo.reason && (
+              <KV label={t.error.detailLabel} value={installInfo.reason} />
+            )}
           </div>
+
+          <div className="flex flex-wrap gap-[10px]">
+            <Button size="sm" onClick={() => setOverlay('logs')}>
+              {t.error.viewLogs}
+            </Button>
+            {/* I7 · 一键反馈直达：生成脱敏包 + 预填 issue，**中间隔一屏给用户看**，
+                他点了才打开浏览器。不会自动上传、不会假装上报成功。 */}
+            {/* I16 · 一键上传日志：脱敏后的日志直接进我们的排障库。 */}
+            <UploadLogs stage={stageOf(state.from)} errorCode={code} summary={state.detail} />
+            <SendToDev code={code} detail={state.detail} />
+            <Button size="sm" onClick={() => setOverlay('feedback')}>
+              {t.error.oneClickFeedback}
+            </Button>
+            {(code === 'E_PULL_FAILED' || code === 'E_PULL_STALLED') && (
+              <OfflineImport variant="button" />
+            )}
+          </div>
+
+          {/* 复查结论（I11 · U1） */}
+          <NowCard check={check} />
+
+          {/* 诊断助手（I4）：先跑确定性规则，认不出来才给「让 AI 帮我看看」。 */}
+          <AssistPanel
+            errorCode={code}
+            errorMessage={state.detail}
+            stage={state.from}
+            onActed={check.refresh}
+          />
         </div>
-
-        <div className="mt-[22px] flex flex-col gap-[10px] border-t border-line pt-[18px]">
-          <KV label={t.error.codeLabel} value={code} />
-          {state.detail && <KV label={t.error.detailLabel} value={state.detail} />}
-        </div>
-
-        <div className="mt-[20px] flex flex-wrap gap-[10px]">
-          {/* I7 · 一键反馈直达：生成脱敏包 + 预填 issue，**中间隔一屏给用户看**，
-              他点了才打开浏览器。不会自动上传、不会假装上报成功。 */}
-          {/* I16 · 一键上传日志：脱敏后的日志直接进我们的排障库，用户只要念一个追踪码。
-              和上面那条「发送诊断给开发者」的区别是：那一条要他自己去 GitHub 贴，
-              这一条是他点一下就到我们手里 —— 客户一休息就断线的那个链条断在这里。 */}
-          <UploadLogs stage={stageOf(state.from)} errorCode={code} summary={state.detail} />
-          <SendToDev code={code} detail={state.detail} />
-          <Button size="sm" onClick={() => setOverlay('feedback')}>
-            {t.error.oneClickFeedback}
-          </Button>
-          {/* 方案 §18 给 E_PULL_FAILED 规定的动作就是「换源重试 / 离线导入」。
-              换源由「重试」那条路自己做（flow::pull 会自动换源 3 次），这里补上离线导入。
-              I16：拉着拉着不动了那一档同样该给这个出口 —— 两个源都不出数据时，
-              离线包是唯一还走得通的路。 */}
-          {(code === 'E_PULL_FAILED' || code === 'E_PULL_STALLED') && <OfflineImport variant="button" />}
-        </div>
-      </Card>
-
-      {/* 复查结论（I11 · U1）。它就在失败卡片下面，用户不用去别处找 */}
-      <NowCard className="mt-gap max-w-[820px]" check={check} />
-
-      {/* 诊断助手（I4）：先跑确定性规则，认不出来才给「让 AI 帮我看看」。
-          错误页是它最该出现的地方 —— 用户走到这里就是卡住了。
-
-          `onActed`：AI 或规则层**跑完任何一个动作**就重查一次现状（I11 · U1）。
-          0.1.9 那次，AI 读了四遍日志、规则层跑过若干动作，界面自始至终
-          没有重新判断过「现在到底好了没有」。 */}
-      <AssistPanel
-        className="mt-gap max-w-[820px]"
-        errorCode={code}
-        errorMessage={state.detail}
-        stage={state.from}
-        onActed={check.refresh}
-      />
+      </ErrorFirstScreen>
     </PlainLayout>
   )
 }

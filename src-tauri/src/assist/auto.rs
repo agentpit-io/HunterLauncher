@@ -1970,15 +1970,14 @@ impl Orchestrator {
             // 模型真的说了「不行」—— 不豁免，问下一趟
             return ReviewGate::Reject;
         }
-        let sensitive: Vec<&Call> = calls
-            .iter()
-            .filter(|c| {
-                actions::spec(&c.id)
-                    .map(|s| s.level == guard::Level::Sensitive)
-                    .unwrap_or(false)
-            })
-            .collect();
-        if !sensitive.is_empty() && sensitive.iter().all(|c| c.id == "install_runtime") {
+        // 豁免只给「内置路线」：`install_runtime` 现在是 `Safe`，提权那条
+        // `install_runtime_system` 是 `Elevated`，**永远不在豁免里**。
+        let offending = calls.iter().any(|c| match actions::spec(&c.id) {
+            Some(s) => s.level >= guard::Level::Sensitive && c.id != "install_runtime",
+            None => true,
+        });
+        let has_builtin_install = calls.iter().any(|c| c.id == "install_runtime");
+        if !offending && has_builtin_install {
             ReviewGate::ExemptInstallRuntime
         } else {
             ReviewGate::Reject
@@ -2252,16 +2251,30 @@ impl Orchestrator {
                         "上次装好的内置运行时还在，把它的虚拟机起起来就行。".to_string(),
                     )),
                     crate::runtime::builtin::Decision::Install => {
-                        let items = crate::runtime::manifest::for_host();
+                        // 0.1.29：内置路线已经试过并且没成，而用户授权到了三级 ——
+                        // 这时才轮到需要系统提权的那条路；它仍然要复核通过。
+                        if crate::runtime::chain::builtin_failed_before()
+                            && LauncherConfig::load()
+                                .assist
+                                .grant_set()
+                                .at_least(guard::Grant::Elevated)
+                        {
+                            return Some((
+                                vec![Call::new("install_runtime_system")],
+                                "内置运行时那条路已经试过、没装成。你授权到了三级，\
+                                 改走需要系统提权的安装方式（会弹系统自己的密码框，\
+                                 会写 /Applications 或 /usr/local）；复核通过之后才执行。"
+                                    .to_string(),
+                            ));
+                        }
+                        // 数字只从侦察证据里那份 `InstallFacts` 来 —— 它和
+                        // `actions::plan` / 界面小字是同一份计算，复核员能对上出处。
+                        let facts = &ev.report.runtime_install;
                         Some((
                             vec![Call::new("install_runtime")],
                             format!(
-                                "这台机器上一个 Docker 都没有（内置清单里 {} 个位置全找过了）。                                 装一套完全放在 ~/.hunter/runtime 里的运行时：{} 个组件、合计 {}，                                 不要管理员密码、不改系统任何地方、设置里可一键卸载。",
-                                crate::runtime::which::builtin_dirs().len(),
-                                items.len(),
-                                crate::assist::probe::human_bytes(
-                                    crate::runtime::manifest::total_bytes(&items)
-                                )
+                                "这台机器上一个可用的 Docker 都没有（按现场证据里列出的全部 PATH 与已知位置找过了）。{}",
+                                crate::runtime::chain::describe_builtin_install(facts)
                             ),
                         ))
                     }
@@ -2297,14 +2310,23 @@ impl Orchestrator {
                     ));
                 }
                 match st {
-                    BuiltinState::Partial(miss) => Some((
-                        vec![Call::new("install_runtime")],
-                        format!(
-                            "上一次安装没装完，Hunter 自己那套运行时还缺 {}。把缺的补齐再起虚拟机 —— \
-                             已经下好并校验过的文件一个字节都不会重下。",
-                            miss.join("、")
-                        ),
-                    )),
+                    BuiltinState::Partial(miss) => {
+                        let facts = &ev.report.runtime_install;
+                        Some((
+                            vec![Call::new("install_runtime")],
+                            format!(
+                                "上一次安装没装完，内置运行时还缺 {} 个组件（{}），合计 {}。\
+                                 把缺的补齐再起虚拟机 —— 已经下好并校验过的文件一个字节都不会重下。",
+                                facts.missing_components.len(),
+                                if miss.is_empty() {
+                                    "清单里还缺的那几条".to_string()
+                                } else {
+                                    miss.join("、")
+                                },
+                                crate::assist::probe::human_bytes(facts.missing_bytes),
+                            ),
+                        ))
+                    }
                     BuiltinState::Stopped => Some((
                         vec![
                             Call::new("start_builtin_runtime"),
@@ -3375,7 +3397,7 @@ pub const AUTO_SYSTEM_PROMPT: &str = "\
 - 国内直连 ghcr.io 经常超时，国内镜像源（中国国内云服务，id 是 tencent）一般能通。
 - Hunter 要 5 个端口：web 3100、api 8100、opencode 3921、postgres 5442、redis 6479，被占时可以往上挪。
 - 启动器会**只读地**沿用用户在系统里配好的网络代理（直连失败时自动走一次代理重试，子进程与虚拟机也会带上）。所以「直连超时」这件事已经自动兜过一层了；不要提议去改代理、DNS、hosts —— 那些动作不存在，提了也只会被拒绝。
-- 这台电脑上没有 Docker 时，启动器会自动依次试三条路把它装好（内置运行时 → OrbStack 官方安装包 → Homebrew），**全部由启动器执行**。把这件事推给用户是不允许的，也没有这样的工具可调。
+- 这台电脑上没有 Docker 时，启动器会先装一套只放在启动器自己运行时目录里的内置运行时（全程用户态、不要管理员密码）。内置这条路没成之后，还有需要系统提权的安装方式，但那要用户另外授权到三级、并且复核通过才会执行。这些都由启动器做，把这件事推给用户是不允许的，也没有这样的工具可调。
 ";
 
 // ── 讲解员（模板，不调模型） ──────────────────────────────────────────────
@@ -3446,8 +3468,9 @@ fn cannot_do(e: &AppError) -> Option<(String, String)> {
             ))
         }
         Code::DockerMissing => Some((
-            "三条路都没能把 Docker 装起来".to_string(),
-            "每一条失败的原话都写在这条消息里，也会一起打进诊断包。".to_string(),
+            "内置运行时这条路没把 Docker 装起来".to_string(),
+            "失败的原话都写在这条消息里，也会一起打进诊断包；需要系统提权的安装方式在三级授权下可以另外触发。"
+                .to_string(),
         )),
         Code::CredHelper => Some((
             "你的 Docker 配置里指定了一个这台电脑上不存在的登录助手".to_string(),
@@ -3790,15 +3813,19 @@ mod tests {
         cfg.save().unwrap();
     }
 
-    /// 复核只对含 `Sensitive` 的计划触发；`Safe` 的计划一个 token 都不该花。
+    /// 复核只对含 `Sensitive` / `Elevated` 的计划触发；
+    /// `install_runtime`（内置路线）是 `Safe`，一个 token 都不该花。
     #[test]
-    fn 只有_sensitive_计划才触发复核() {
+    fn 只有_sensitive_或提权计划才触发复核() {
         assert!(!super::super::reviewer::needs_review(&[
             Call::new("remap_ports"),
             Call::new("compose_down_own"),
         ]));
-        assert!(super::super::reviewer::needs_review(&[Call::new(
+        assert!(!super::super::reviewer::needs_review(&[Call::new(
             "install_runtime"
+        )]));
+        assert!(super::super::reviewer::needs_review(&[Call::new(
+            "install_runtime_system"
         )]));
     }
 
@@ -3836,7 +3863,8 @@ mod tests {
     fn i7_的动作在表里且级别正确() {
         use super::super::guard::Level;
         for (id, lv) in [
-            ("install_runtime", Level::Sensitive),
+            ("install_runtime", Level::Safe),
+            ("install_runtime_system", Level::Elevated),
             ("reuse_existing_hunter", Level::Sensitive),
             ("start_builtin_runtime", Level::Safe),
             ("uninstall_builtin_runtime", Level::Sensitive),
@@ -4204,10 +4232,12 @@ mod tests {
             vec![Call::new("reuse_existing_hunter")],
             vec![Call::new("uninstall_builtin_runtime")],
             vec![Call::new("repair_builtin_runtime")],
+            // 需要系统提权的那条**永远不在豁免里**
+            vec![Call::new("install_runtime_system")],
             // 和 install_runtime 混在一起也不行 —— 另一个动作没人审过
             vec![
                 Call::new("install_runtime"),
-                Call::new("uninstall_builtin_runtime"),
+                Call::new("install_runtime_system"),
             ],
         ] {
             assert_eq!(

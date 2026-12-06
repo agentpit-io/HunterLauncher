@@ -7,17 +7,18 @@
 //! > 请在终端里执行：brew install --cask orbstack（或者去 orbstack.dev 下载）
 //!
 //! 0.1.7 在用户 Mac 上就停在这张卡片上。用户的原则很清楚：
-//! **所有能替他做的事都不要让他自己做**。所以这一轮把「一条路 + 一张卡片」
-//! 换成「三条路依次自动走完」，每一条都是启动器自己执行：
+//! **所有能替他做的事都不要让他自己做**。
 //!
-//! | 顺序 | 路线 | 要下多少 | 要密码吗 |
+//! ## 0.1.29：分成两条链，不再塞进同一个动作
+//!
+//! | 链 | 路线 | 要密码吗 | 级别 |
 //! |---|---|---|---|
-//! | ① | **内置运行时**（Colima + Lima + docker CLI + compose + 虚拟机镜像） | 约 436 MB | 不要 |
-//! | ② | **OrbStack 官方安装包**（下 dmg → 验苹果签名与公证 → 装 → 打开 → 等就绪） | 约 200 MB | 装到「应用程序」时可能要 |
-//! | ③ | **Homebrew**（没有就先替你装 brew）→ `brew install --cask orbstack` | 视情况 | 会要（brew 要写系统目录） |
+//! | [`routes`]（`install_runtime`） | **内置运行时**（Colima + Lima + docker CLI + compose + 虚拟机镜像） | 不要 | `Safe` |
+//! | [`system_routes`]（`install_runtime_system`） | **OrbStack 官方安装包** → **Homebrew** | 会（写系统目录） | `Elevated` |
 //!
-//! 前一条失败了才走下一条，**每一条开始前都在界面上说一句人话 + 预计下载量**，
-//! 要密码的那一步先说清楚为什么要。
+//! **内置失败就停**：`install_docker` 只跑第一条链，失败留下标记；
+//! 提权那两条由 `install_runtime_system` 单独触发，必须用户授权到三级并通过复核。
+//! 每一条路线开始前都在界面上说一句人话 + 预计下载量，要密码的那一步先说清楚为什么要。
 //!
 //! ## 什么算「这条路成功了」
 //!
@@ -65,9 +66,9 @@ impl Route {
     pub fn intro(self) -> String {
         match self {
             Route::Builtin => {
-                let items = super::manifest::for_host();
+                let items = crate::runtime::manifest::for_host();
                 let missing = builtin::missing_items();
-                let bytes = super::manifest::total_bytes(&missing);
+                let bytes = crate::runtime::manifest::total_bytes(&missing);
                 if items.is_empty() {
                     "正在装内置的容器运行时".to_string()
                 } else if bytes == 0 {
@@ -95,12 +96,16 @@ impl Route {
     }
 }
 
-/// 这台机器上按顺序要试哪几条路。
+/// `install_runtime` 要跑的那条链：**只有内置路线**（0.1.29 起）。
 ///
-/// 用户在设置里把 `install_route` 选成 `orbstack` 时，把 OrbStack 提到最前面 ——
-/// **顺序变，链条不变**：每一条仍然会依次试下去。
+/// 需要管理员权限的 OrbStack / Homebrew 不在这个列表里 —— 它们是
+/// [`system_routes`]，由单独的 `install_runtime_system` 动作触发。
+/// 这样切开的理由：把三条路塞进一个 `Sensitive` 动作，文案却承认后两条要提权，
+/// 复核员每轮都能据此正当地否决；而内置路线本身全程用户态，
+/// 应该降到 `Safe`，点一下就能走。
 pub fn routes() -> Vec<Route> {
     if cfg!(windows) {
+        // Windows 的内置路线就是系统自带的静默安装（UAC 由系统弹）。
         return vec![Route::WinDockerDesktop];
     }
     if !cfg!(target_os = "macos") {
@@ -108,13 +113,130 @@ pub fn routes() -> Vec<Route> {
         // 这一轮没有做那条链路 —— **如实返回空**，不假装有办法
         return Vec::new();
     }
-    let prefer_orbstack = crate::config::LauncherConfig::load().runtime.route()
-        == crate::config::InstallRoute::OrbStack;
-    if prefer_orbstack {
-        vec![Route::OrbStack, Route::Builtin, Route::Homebrew]
-    } else {
-        vec![Route::Builtin, Route::OrbStack, Route::Homebrew]
+    vec![Route::Builtin]
+}
+
+/// `install_runtime_system` 要跑的那条链：**只有需要系统提权的两条**。
+///
+/// 用户把 `install_route` 选成 `orbstack` 时把 OrbStack 提到前面；
+/// 但这两条本来就会依次试，顺序只影响谁先弹授权框。
+pub fn system_routes() -> Vec<Route> {
+    if !cfg!(target_os = "macos") {
+        return Vec::new();
     }
+    // 这里只有两条，`install_route` 的偏好不影响先后（OrbStack 官方包更短、
+    // 弹框更少，永远先试它；Homebrew 是最后那条）。
+    vec![Route::OrbStack, Route::Homebrew]
+}
+
+/// 内置运行时的安装事实。**所有数字都从这份清单与磁盘现状算出来**，
+/// 计划、界面小字、侦察证据三处引用的都是同一份。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallFacts {
+    /// 这个平台能不能装内置路线
+    pub available: bool,
+    /// 不能装时的一句话原因
+    pub reason: Option<String>,
+    /// 当前平台清单里的组件数
+    pub components: usize,
+    /// 还缺的组件标签（缺几个就是几个）
+    pub missing_components: Vec<String>,
+    /// 还缺的字节数（清单里的真实 size 之和）
+    pub missing_bytes: u64,
+    /// 整份平台清单的字节数
+    pub total_bytes: u64,
+    /// 落地目录（未脱敏；展示前调 `redact::mask_home`）
+    pub runtime_dir: String,
+    /// 这条路线会不会弹系统授权框
+    pub needs_password: bool,
+}
+
+/// 算一份 [`InstallFacts`]。没有副作用。
+pub fn builtin_install_facts() -> InstallFacts {
+    let list = routes();
+    let supported = if cfg!(windows) {
+        Ok(()) // Windows 由 WinDockerDesktop 自己处理 UAC
+    } else {
+        builtin::supported()
+    };
+    let missing = builtin::missing_items();
+    let items = crate::runtime::manifest::for_host();
+    let reason = if list.is_empty() {
+        Some(platform_cannot_install(&super::docker::detect()))
+    } else {
+        supported.err()
+    };
+    InstallFacts {
+        available: reason.is_none() && !list.is_empty(),
+        reason,
+        components: items.len(),
+        missing_components: missing.iter().map(|i| i.label()).collect(),
+        missing_bytes: crate::runtime::manifest::total_bytes(&missing),
+        total_bytes: crate::runtime::manifest::total_bytes(&items),
+        runtime_dir: crate::paths::runtime_dir().to_string_lossy().into_owned(),
+        needs_password: cfg!(windows),
+    }
+}
+
+/// 给计划、界面小字与证据共用的一句人话。**数字只来自传入的事实。**
+pub fn describe_builtin_install(f: &InstallFacts) -> String {
+    if !f.available {
+        return f
+            .reason
+            .clone()
+            .unwrap_or_else(|| "这个平台上暂时不能替你装内置运行时。".to_string());
+    }
+    if cfg!(windows) {
+        return "自动下载并静默安装 Docker Desktop：自动限制虚拟化内存占用、跳过英文欢迎向导、\
+                默认安装到空间充裕的非系统盘；需要管理员权限时会弹一次 Windows 系统授权框。"
+            .to_string();
+    }
+    let dir = crate::redact::mask_home(&f.runtime_dir);
+    if f.components == 0 {
+        return format!(
+            "装一套只放在 {dir} 里的内置运行时；需要管理员权限的那一步会弹系统自己的授权框，\
+             密码由系统收、启动器看不存。"
+        );
+    }
+    if f.missing_components.is_empty() {
+        return format!(
+            "内置运行时的 {} 个组件都已经下好并按清单校验过，直接起虚拟机就行；\
+             不写系统目录、不弹管理员密码框。",
+            f.components
+        );
+    }
+    format!(
+        "装一套只放在 {dir} 里的内置运行时：清单里这台机器共 {} 个组件，现在还缺 {} 个、合计 {}，\
+         每个文件按清单里的 sha256/sha512 校验；不写系统目录、不弹管理员密码框，设置里可以一键卸载。",
+        f.components,
+        f.missing_components.len(),
+        crate::assist::probe::human_bytes(f.missing_bytes)
+    )
+}
+
+/// 内置路线失败过的标记文件。**只在启动器自己的运行时目录里**。
+fn builtin_failed_marker() -> std::path::PathBuf {
+    crate::paths::runtime_dir().join(".install-failed")
+}
+
+/// 内置路线这次失败了，留个标记：`install_runtime_system` 只有看到它才允许规划。
+pub fn mark_builtin_failed(reason: &str) {
+    let p = builtin_failed_marker();
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(&p, reason);
+}
+
+/// 内置路线成功（或用户重新选了内置路线）之后清掉标记。
+pub fn clear_builtin_failed() {
+    let _ = std::fs::remove_file(builtin_failed_marker());
+}
+
+/// 内置路线在这台机器上失败过吗。**提权路线的前置条件。**
+pub fn builtin_failed_before() -> bool {
+    builtin_failed_marker().is_file()
 }
 
 /// 等 docker 后台服务真的起来。**这是每条路线唯一的成功判据。**
@@ -249,6 +371,7 @@ fn pin_docker_path() {
 }
 
 /// 一次兜底链的结果。
+#[derive(Debug)]
 pub struct Outcome {
     /// 最后是哪条路成的
     pub route: Route,
@@ -258,16 +381,17 @@ pub struct Outcome {
     pub failed: Vec<(Route, String)>,
 }
 
-/// 替用户把 Docker 装好并起来。**一条路失败就自动走下一条，中间不问人。**
+/// 装内置运行时并起来。**只跑内置路线；失败就停**，提权路线不在这里偷偷接着跑。
 pub fn install_docker(p: &mut builtin::Progress) -> AppResult<Outcome> {
     // ① 先问本机已有的：有在跑的就一个字节都不下
     match builtin::decide() {
         builtin::Decision::AlreadyRunning(who) => {
+            clear_builtin_failed();
             return Ok(Outcome {
                 route: Route::Builtin,
                 message: format!("{who} 正在运行，一个字节都不用下。"),
                 failed: Vec::new(),
-            })
+            });
         }
         builtin::Decision::StartExisting(app) => {
             // 装了没起：先把它点起来，这比再装一套快得多
@@ -283,6 +407,7 @@ pub fn install_docker(p: &mut builtin::Progress) -> AppResult<Outcome> {
             ) {
                 Ok(_) => {
                     if wait_daemon(Duration::from_secs(180), p.say) {
+                        clear_builtin_failed();
                         return Ok(Outcome {
                             route: Route::Builtin,
                             message: format!(
@@ -309,11 +434,72 @@ pub fn install_docker(p: &mut builtin::Progress) -> AppResult<Outcome> {
             platform_cannot_install(&super::docker::detect()),
         ));
     }
+    match run_chain(list, p) {
+        Ok(out) => {
+            clear_builtin_failed();
+            Ok(out)
+        }
+        Err(ChainEnd::Cancelled) => Err(AppError::new(Code::Unknown, "安装被取消了。".to_string())),
+        Err(ChainEnd::AllFailed(failed)) => {
+            let detail = failure_detail(&failed);
+            // **内置路线失败就停**：提权路线不在这里偷偷接着跑，
+            // 它要不要走由 `install_runtime_system` 单独决定。
+            mark_builtin_failed(&detail);
+            Err(AppError::new(
+                Code::DockerMissing,
+                format!("内置的容器运行时没能装起来：\n{detail}"),
+            ))
+        }
+    }
+}
+
+/// 走需要管理员权限的那两条路（OrbStack / Homebrew）。
+///
+/// **只有内置路线失败过才允许进来**；成功之后清掉失败标记。
+pub fn install_system_docker(p: &mut builtin::Progress) -> AppResult<Outcome> {
+    if !builtin_failed_before() {
+        return Err(AppError::new(
+            Code::NotImplemented,
+            "内置运行时那条路还没试过、或者已经装好了 —— 需要系统提权的安装方式不先跑。"
+                .to_string(),
+        ));
+    }
+    let list = system_routes();
+    if list.is_empty() {
+        return Err(AppError::new(
+            Code::NotImplemented,
+            "这个平台上没有可用的系统级安装路线。".to_string(),
+        ));
+    }
+    match run_chain(list, p) {
+        Ok(out) => {
+            clear_builtin_failed();
+            Ok(out)
+        }
+        Err(ChainEnd::Cancelled) => Err(AppError::new(Code::Unknown, "安装被取消了。".to_string())),
+        Err(ChainEnd::AllFailed(failed)) => {
+            let detail = failure_detail(&failed);
+            Err(AppError::new(
+                Code::DockerMissing,
+                format!("需要系统提权的安装方式也没能装起来：\n{detail}"),
+            ))
+        }
+    }
+}
+
+/// 一条链跑完的两种失败。取消不算「这条路失败」，所以不写标记。
+enum ChainEnd {
+    Cancelled,
+    AllFailed(Vec<(Route, String)>),
+}
+
+/// 依次跑一条链，**前一条失败才走下一条**。成功立即返回。
+fn run_chain(list: Vec<Route>, p: &mut builtin::Progress) -> Result<Outcome, ChainEnd> {
     let mut failed: Vec<(Route, String)> = Vec::new();
     let total = list.len();
     for (i, route) in list.into_iter().enumerate() {
         if (p.cancel)() {
-            return Err(AppError::new(Code::Unknown, "安装被取消了。".to_string()));
+            return Err(ChainEnd::Cancelled);
         }
         // 每条路线的**开始**都要在日志与事件流里留一条（0.1.28）：
         // 0.1.27 的失败现场里，三条路一条都没跑，用户只看到一句
@@ -325,11 +511,12 @@ pub fn install_docker(p: &mut builtin::Progress) -> AppResult<Outcome> {
             route.label()
         );
         (p.say)(&route.intro());
+        let level = route_level(route);
         crate::assist::guard::audit(
             "install_runtime_route",
             &std::collections::BTreeMap::from([("route".to_string(), route.as_str().to_string())]),
             crate::assist::guard::Proposer::Orchestrator,
-            Some(crate::assist::guard::Level::Sensitive),
+            Some(level),
             "开始这条路线",
         );
         let t0 = Instant::now();
@@ -358,7 +545,7 @@ pub fn install_docker(p: &mut builtin::Progress) -> AppResult<Outcome> {
                         route.as_str().to_string(),
                     )]),
                     crate::assist::guard::Proposer::Orchestrator,
-                    Some(crate::assist::guard::Level::Sensitive),
+                    Some(level),
                     &format!("成功：{message}"),
                 );
                 return Ok(Outcome {
@@ -391,24 +578,31 @@ pub fn install_docker(p: &mut builtin::Progress) -> AppResult<Outcome> {
                         route.as_str().to_string(),
                     )]),
                     crate::assist::guard::Proposer::Orchestrator,
-                    Some(crate::assist::guard::Level::Sensitive),
+                    Some(level),
                     &format!("失败：{}", e.msg),
                 );
                 failed.push((route, e.msg));
             }
         }
     }
-    // 三条路都没走通。**把每一条的原话都带上** —— 这份文字会进诊断包，
-    // 而诊断包是用户最后那条出路
-    let detail = failed
+    Err(ChainEnd::AllFailed(failed))
+}
+
+/// 审计里这条路线按哪一级记：内置是 `Safe`，提权两条是 `Elevated`。
+fn route_level(route: Route) -> crate::assist::guard::Level {
+    match route {
+        Route::Builtin | Route::WinDockerDesktop => crate::assist::guard::Level::Safe,
+        Route::OrbStack | Route::Homebrew => crate::assist::guard::Level::Elevated,
+    }
+}
+
+/// 失败路线的原话，一条一行。**这份文字会进诊断包。**
+fn failure_detail(failed: &[(Route, String)]) -> String {
+    failed
         .iter()
         .map(|(r, e)| format!("{}：{e}", r.label()))
         .collect::<Vec<_>>()
-        .join("\n");
-    Err(AppError::new(
-        Code::DockerMissing,
-        format!("三条路都试过了，都没能把 Docker 装起来：\n{detail}"),
-    ))
+        .join("\n")
 }
 
 /// 这个平台上，启动器还不能替用户**装** Docker 时，那一句**如实**的说明。
@@ -475,21 +669,77 @@ fn platform_cannot_install_on(
 mod tests {
     use super::*;
 
-    /// 顺序就是任务书里写的那个顺序。
+    /// 0.1.29：内置链与提权链分开，`install_runtime` 只跑内置那一条。
     #[test]
-    fn 三条路的顺序() {
+    fn 内置链与提权链分开了() {
         if cfg!(target_os = "macos") {
-            let r = routes();
-            assert_eq!(r.len(), 3, "{r:?}");
-            assert_eq!(r[0], Route::Builtin);
-            assert_eq!(r[1], Route::OrbStack);
-            assert_eq!(r[2], Route::Homebrew);
+            assert_eq!(routes(), vec![Route::Builtin]);
+            assert_eq!(system_routes(), vec![Route::OrbStack, Route::Homebrew]);
         } else if cfg!(windows) {
-            let r = routes();
-            assert_eq!(r, vec![Route::WinDockerDesktop]);
+            assert_eq!(routes(), vec![Route::WinDockerDesktop]);
+            assert!(system_routes().is_empty());
         } else {
             assert!(routes().is_empty(), "Linux 平台上如实返回空");
+            assert!(system_routes().is_empty());
         }
+    }
+
+    /// 清单事实的组件数与体积必须等于 manifest 的真实计算（不是另算一套）。
+    #[test]
+    fn 安装事实的数字来自清单() {
+        let f = builtin_install_facts();
+        let items = crate::runtime::manifest::for_host();
+        let missing = builtin::missing_items();
+        assert_eq!(f.components, items.len());
+        assert_eq!(f.missing_components.len(), missing.len());
+        assert_eq!(
+            f.missing_bytes,
+            crate::runtime::manifest::total_bytes(&missing)
+        );
+        assert_eq!(f.total_bytes, crate::runtime::manifest::total_bytes(&items));
+        let text = describe_builtin_install(&f);
+        if f.components > 0 && !f.missing_components.is_empty() {
+            assert!(
+                text.contains(&f.components.to_string()),
+                "计划文案里的组件数要和清单一致：{text}"
+            );
+            assert!(
+                text.contains(&crate::assist::probe::human_bytes(f.missing_bytes)),
+                "计划文案里的体积要和清单一致：{text}"
+            );
+        }
+        // 绝对化措辞不许再出现
+        for bad in ["OrbStack", "Homebrew", "不改系统任何地方"] {
+            assert!(!text.contains(bad), "内置路线文案里出现了「{bad}」：{text}");
+        }
+    }
+
+    /// 内置路线没失败过时，提权路线一步都不许跑。
+    #[test]
+    fn 内置没失败时不许跑提权路线() {
+        let _h = crate::paths::test_home("chain-no-system-before-builtin");
+        clear_builtin_failed();
+        assert!(!builtin_failed_before());
+        let mut say = |_: &str| {};
+        let mut nb = |_: u64, _: u64| {};
+        let no_cancel = || false;
+        let mut pr = builtin::Progress {
+            say: &mut say,
+            bytes: &mut nb,
+            cancel: &no_cancel,
+        };
+        let e = install_system_docker(&mut pr).expect_err("没试过内置路线就不该走提权");
+        assert!(e.msg.contains("内置运行时"), "{}", e.msg);
+    }
+
+    /// 失败标记只写在启动器自己的运行时目录里，可清掉。
+    #[test]
+    fn 失败标记可写可清() {
+        let _h = crate::paths::test_home("chain-marker");
+        mark_builtin_failed("内置运行时：下载超时");
+        assert!(builtin_failed_before());
+        clear_builtin_failed();
+        assert!(!builtin_failed_before());
     }
 
     /// 每条路线开始前那句话里**必须有「要下多少」或者「要不要密码」**，

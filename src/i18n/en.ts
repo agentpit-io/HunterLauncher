@@ -162,13 +162,13 @@ const en: Dict = {
     ],
     askTitle: 'It decides these on its own — it will not ask you',
     ask: [
-      'New software is needed — it tries the least intrusive route first (a runtime inside Hunter\'s own folder), then the official installer, and only last the one that needs a password',
+      'New software is needed — it installs a built-in runtime that writes only inside Hunter\'s own folder; only if you separately grant level 3 will it move on to an install method that needs system privileges',
       'Another Hunter is already on this machine — it keeps both side by side on a different set of ports and does not touch yours (switch to using the existing one in Settings)',
       'This run is out of token budget — it keeps going with fixed rules only, and writes a redacted diagnostic bundle if it still cannot finish',
     ],
     allowInstallTitle: 'If this computer has no Docker, let the launcher install one for you',
     allowInstallBody:
-      "It goes into Hunter's own folder ~/.hunter/runtime first — nothing system-wide is changed, no password is needed, and one click in Settings removes it completely. If that route fails it falls back to the official OrbStack installer and then to Homebrew; those two write into system directories, so macOS will show its own password box once (the password goes to macOS — the launcher never sees or stores it).",
+      "It goes into Hunter's own folder ~/.hunter/runtime first: only that directory is written, every file is checked against the sha256/sha512 in the manifest, no admin password is needed, and one click in Settings removes it completely. If that route fails, install methods that need system privileges (the official OrbStack installer / Homebrew) run only after you separately grant level 3 and the reviewer approves — those write into system directories, so macOS will show its own password box once (the password goes to macOS — the launcher never sees or stores it).",
     allowInstallOff:
       'Leave it unticked and the launcher installs nothing; on a machine without Docker it will simply tell you where it got stuck.',
     startBtn: 'Start installing',
@@ -848,7 +848,7 @@ const en: Dict = {
       "Hunter's six services run in containers, so this computer needs a container runtime. If OrbStack / Docker Desktop / Colima is already installed, the launcher just uses it and neither option below applies.",
     routeBuiltin: 'Built-in runtime (recommended, no clicks needed)',
     routeBuiltinHint:
-      'Puts Colima + Lima + the docker client + compose into ~/.hunter/runtime. Versions and checksums are pinned in the program and every file is verified after download. Nothing system-wide is changed, no admin password is needed, and one click below removes it completely.',
+      'Puts Colima + Lima + the docker client + compose into ~/.hunter/runtime. Versions and checksums are pinned in the program and every file is verified after download. Only that directory is written, no admin password is needed, and one click below removes it completely.',
     routeOrbstack: 'Official OrbStack installer (needs a few clicks from you)',
     routeOrbstackHint:
       "Downloads the official dmg, verifies Apple's signature and notarization, then installs it into Applications. Faster to install, but the first time OrbStack opens, macOS and OrbStack itself will show a welcome screen and may ask for your admin password — that is between you and them; the launcher will not click it for you. Also: OrbStack is free for personal use and requires a licence for commercial use.",
@@ -1228,6 +1228,24 @@ const en: Dict = {
       `The outbound gate found something sensitive in the text that would be sent and blocked it: ${what}. The "Open GitHub" button is withheld here — please review the bundle above and paste it manually.`,
     oneClickFeedback: 'Report this',
     viewLogs: 'View logs',
+    primaryInstall: 'Install Docker for me',
+    primaryInstalling: 'Installing Docker…',
+    primaryInstallRetry: 'Try again',
+    primaryRetry: 'Retry',
+    installHint: (components: number, missing: number, size: string) =>
+      `Built-in runtime: ${components} components, ${missing} still missing, ${size} in total · no admin password · writes only Hunter's own folder`,
+    installAllReady: 'All built-in runtime components are downloaded — just start the VM · no admin password',
+    installHintNoNumbers: 'Install a runtime that lives only in Hunter\'s own folder · no admin password',
+    installNeedsPassword: 'one system permission prompt',
+    installUnsupported: 'The launcher cannot install the built-in runtime on this platform',
+    installFailed: 'It did not install — see the details for the reason.',
+    installDone: 'Installed — continuing with Hunter.',
+    installSublineIdle: 'This installs the built-in runtime: no system directories, one-click uninstall in settings',
+    retrySubline: 'Runs the failed step once more',
+    detailsShow: 'Show details and diagnostics',
+    detailsHide: 'Hide details and diagnostics',
+    detailsChecking: 'Checking the current state…',
+    detailsSummary: (ready: number, total: number) => `${ready}/${total} services ready`,
     close: 'Close',
     nowTitle: 'What things look like right now',
     nowBadge: 'measured',
@@ -1240,7 +1258,7 @@ const en: Dict = {
     nowHide: 'Hide the evidence',
     nowAutoHint: 'This re-checks every 20 seconds; if everything is fine it takes you to the dashboard',
     codes: {
-      E_DOCKER_MISSING: { title: 'Docker not found', hint: 'The launcher needs Docker to deploy Hunter. Install it, then check again.' },
+      E_DOCKER_MISSING: { title: 'Docker not found', hint: 'Hunter needs Docker to deploy, and the launcher can install it for you.' },
       E_DAEMON_DOWN: { title: 'Docker daemon is not running', hint: 'The launcher already tried to start it for you and did not succeed. What it tried, and where it stopped, is listed below.' },
       E_BUILTIN_DOWN: {
         title: "Hunter's own VM is not running",
