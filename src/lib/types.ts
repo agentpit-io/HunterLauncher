@@ -295,6 +295,22 @@ export interface ModelListResult {
   models: string[]
 }
 
+/**
+ * 「把当前模型写进网页」的结果（v0.1.30）。
+ *
+ * **不含任何 key**：`baseUrl` 是给界面和日志看的地址，`details` 是过程说明。
+ */
+export interface ModelSyncOutcome {
+  ok: boolean
+  /** already-configured | database | env-fallback | skipped | not-running | needs-key */
+  via: string
+  viaLabel: string
+  message: string
+  baseUrl: string
+  model: string
+  details: string[]
+}
+
 /** 一张服务商 / 聚合网关预设卡（`src/assets/llm-providers.json`）。 */
 export interface ProviderPreset {
   id: string
@@ -411,9 +427,35 @@ export interface UpstreamFacts {
   /** env | db | none */
   llmSource: string | null
   llmModel: string | null
+  /** 上游认为「配好了没有」：地址、key、模型三项都非空（v0.1.30） */
+  llmConfigured: boolean | null
+  /** 网页当前生效的模型地址（只从 /api/setup/status 挑这一个字段） */
+  llmBaseUrl: string | null
+  /** 三项是不是被环境变量锁住 */
+  llmEnvLocked: boolean | null
   builtinQuota: boolean | null
   dataSupplyConfigured: boolean | null
   reason: string | null
+}
+
+/**
+ * 运行面板「当前模型」卡片（v0.1.30）。
+ *
+ * 优先来自网页 `/api/setup/status`；网页读不到时才回退启动器配置，
+ * 这时 `source = "config"` 且 `configured = false`。
+ */
+export interface ModelStatus {
+  configured: boolean
+  /** db | env | config | none */
+  source: string
+  baseUrl: string
+  model: string
+  builtin: boolean
+  local: boolean
+  /** DeepSeek / 本机 Ollama / Hunter 内置额度 … */
+  provider: string
+  /** 卡片第一行：`DeepSeek · deepseek-flash` / `未配置` */
+  label: string
 }
 
 /** 上游确实没有、因此界面只能显示「—」的接口。与成果文档「需上游配合」同一份清单。 */
@@ -427,6 +469,8 @@ export interface RuntimeStatus {
   /** 今日额度，来自网关的 /api/saas/llm/quota；拿不到就是 null */
   quota: QuotaInfo | null
   latestTag: string | null
+  /** 运行面板「当前模型」卡片：优先网页状态，其次启动器配置 */
+  currentModel: ModelStatus
   /**
    * 「网页现在打得开吗」—— **面板大标题唯一的依据**（I17 · P0-1）。
    *

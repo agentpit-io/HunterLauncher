@@ -14,6 +14,16 @@ export interface Store {
   t: Dict
   overlay: Overlay
   setOverlay: (o: Overlay) => void
+  /**
+   * 打开设置页并定位到某一区域（v0.1.30）。
+   *
+   * 运行面板「修改模型设置」按钮用它 —— 点下去必须直接到模型那一块，
+   * 而不是让用户自己在设置页里再找一遍。
+   */
+  openSettings: (focus?: 'model') => void
+  /** 本次打开设置页要定位的区域；Settings 消费一次后置空。 */
+  settingsFocus: 'model' | null
+  clearSettingsFocus: () => void
   demo: boolean
   /**
    * 一句要带到下一页去的话（I11 · U1）。

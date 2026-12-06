@@ -48,6 +48,9 @@ const DEMO_STATES: Record<string, State> = {
   'dashboard-lan': { name: 'Ready' },
   // I16 · P0-4：六个容器全 exited。看的是顶上那行大字与副标题**不再打架**
   'dashboard-stopped': { name: 'Ready' },
+  // v0.1.30：运行面板「当前模型」卡片的另外两档（自带云模型 / 还没选）
+  'dashboard-model-own': { name: 'Ready' },
+  'dashboard-model-later': { name: 'Ready' },
   // R1：装过但运行时问不出来 —— 顶上那块说清「装过、不用重装」，
   // 主按钮是「启动运行时」（**不是**「重新安装」）
   'dashboard-runtime-down': { name: 'Ready' },
@@ -170,6 +173,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // 演示模式固定中文，截图才对得上视觉稿；正常模式按系统语言猜一个初值
   const [locale, setLocale] = useState<Locale>(() => (DEMO ? 'zh-CN' : guessLocale()))
   const [overlay, setOverlay] = useState<Overlay>(initialOverlay)
+  // v0.1.30：打开设置页时要定位到哪一块（目前只有「模型」）。
+  const [settingsFocus, setSettingsFocus] = useState<'model' | null>(null)
   // 「刚才其实已经好了」那句话，跨页带一下（I11 · U1）
   const [notice, setNotice] = useState<string | null>(null)
   // 开机那一次复查的结果（I12 · R1）。「正在检查」页与「检测到上次的数据」页都读它
@@ -249,6 +254,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       t: dictOf(locale),
       overlay,
       setOverlay,
+      openSettings: (focus) => {
+        setSettingsFocus(focus ?? null)
+        setOverlay('settings')
+      },
+      settingsFocus,
+      clearSettingsFocus: () => setSettingsFocus(null),
       demo: DEMO,
       notice,
       setNotice,
@@ -259,7 +270,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setLogUploadTrigger((n) => n + 1)
       },
     }),
-    [state, locale, overlay, notice, boot, logUploadTrigger],
+    [state, locale, overlay, settingsFocus, notice, boot, logUploadTrigger],
   )
 
   return <StoreCtx.Provider value={value}>{children}</StoreCtx.Provider>

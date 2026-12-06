@@ -686,12 +686,12 @@ const zhCN = {
     updateBadge: (tag: string) => `有新版本 ${tag}`,
     times: '次',
     ownModel: '自带模型',
-    keyMissing: 'api 自报没有读到 hunter key（/api/health 的 hunter_api_key = missing）。工具调用会 403，检查 ~/.hunter/app/.env 后重启容器。',
-    noKeyTitle: '未使用官方 key',
-    noKeyBody:
-      '行情数据、工具调用、SKILL 市场与 Kronos 走势预测都没有启用；当前使用免 key 的 akshare 行情，精度与覆盖不如官方数据源。',
-    noKeyApply: '申请官方 key，解锁数据与工具',
-    quotaNoOfficial: '未使用官方额度（正在用你自己的模型）',
+    // v0.1.30：运行面板只留一张中性的「当前模型」卡片，不推销官方 key。
+    currentModel: '当前模型',
+    currentModelHint: '模型可以随时更换，点右侧按钮进入设置。',
+    currentModelPending: '这个模型还没写进网页，点右侧按钮完成一次同步；也可以直接换一个。',
+    changeModel: '修改模型设置',
+    quotaNoOfficial: '官方额度未启用（当前使用你自己的模型）',
     // I7：升级上来的老机器才会看到这一条（新装的一律只绑本机，见 done.tips）
     lanTitle: '当前网页对局域网开放',
     lanBody:
@@ -947,6 +947,11 @@ const zhCN = {
     modelUnlocked: '当前模型由网页管理：可以在网页首启向导或设置里随时更换。',
     modelClearEnv: '改为网页管理',
     modelClearing: '正在清空并重建服务…',
+    modelWebManage: '允许在网页里更换模型',
+    modelWebManageOn: '切换后把模型写进网页数据库，之后在网页里随时能改（推荐）。',
+    modelWebManageOff: '模型会写死进 .env，网页里会被锁定；之后只能在启动器设置里改。',
+    modelSyncWeb: '把当前模型写入网页',
+    modelSyncing: '正在写入网页…',
     unlockTitle: '解锁数据与工具',
     unlockBody: '当前没有官方 key：行情数据、工具调用、SKILL 市场与 Kronos 走势预测未启用。',
     unlockApply: '申请官方 key',

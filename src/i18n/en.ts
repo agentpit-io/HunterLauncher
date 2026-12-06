@@ -664,13 +664,13 @@ const en: Dict = {
     updateBadge: (tag: string) => `Update ${tag} available`,
     times: '',
     ownModel: 'Own model',
-    keyMissing:
-      'The api container reports it has no hunter key (/api/health says hunter_api_key = missing). Tool calls will 403 — check ~/.hunter/app/.env and restart the containers.',
-    noKeyTitle: 'No official key in use',
-    noKeyBody:
-      'Market data, tool calling, the SKILL marketplace and Kronos forecasts are disabled. The keyless akshare feed is in use; its coverage and accuracy are below the official data source.',
-    noKeyApply: 'Get an official key to unlock data and tools',
-    quotaNoOfficial: 'Official quota not in use (your own model is active)',
+    // v0.1.30: a neutral "current model" card replaces the official-key promo.
+    currentModel: 'Current model',
+    currentModelHint: 'You can change the model at any time — use the button on the right.',
+    currentModelPending:
+      'This model is not in the web configuration yet — use the button on the right to sync it, or pick another one.',
+    changeModel: 'Change model settings',
+    quotaNoOfficial: 'Official quota is not enabled (your own model is active)',
     lanTitle: 'The web page is open to your local network',
     lanBody:
       'Any other device on the same network can open this address and use it with no password, on your quota. The new version allows this computer only — the upgrade did not touch your configuration; you can tighten it here.',
@@ -916,6 +916,13 @@ const en: Dict = {
     modelUnlocked: 'The model is managed by the web UI: change it in the web wizard or Settings at any time.',
     modelClearEnv: 'Manage in web UI',
     modelClearing: 'Clearing .env and recreating services…',
+    modelWebManage: 'Allow changing the model in the web UI',
+    modelWebManageOn:
+      'After switching, the model is saved in the web database and can be changed there at any time (recommended).',
+    modelWebManageOff:
+      'The model is written into .env, so the web UI is locked; change it in launcher Settings later.',
+    modelSyncWeb: 'Write current model into the web UI',
+    modelSyncing: 'Writing to the web UI…',
     unlockTitle: 'Unlock data and tools',
     unlockBody:
       'No official key is configured: market data, tool calling, the SKILL marketplace and Kronos forecasts are disabled.',

@@ -74,7 +74,7 @@ export const DEMO_MARKER = 'HUNTER_DEMO_DATA_MARKER'
  * I8 之前它一直停在 `0.1.0`，于是每一轮的截图右上角都写着「启动器 v0.1.0」，
  * 看图的人分不清那是哪一版的界面（I8 截图时才发现）。
  */
-export const DEMO_LAUNCHER_VERSION = '0.1.29'
+export const DEMO_LAUNCHER_VERSION = '0.1.30'
 export const DEMO_HUNTER_TAG = '1.1.0'
 export const DEMO_LATEST_TAG = '1.2.0'
 export const DEMO_REGISTRY = 'ghcr.io/agentpit-io'
@@ -471,6 +471,17 @@ export const demoRuntime: RuntimeStatus = {
   running: true,
   uptimeSeconds: 3 * 86400 + 6 * 3600,
   webUrl: 'http://localhost:3100',
+  // v0.1.30：运行面板的「当前模型」卡片。演示里是官方内置额度那一档。
+  currentModel: {
+    configured: true,
+    source: 'env',
+    baseUrl: 'https://hunter.agentpit.io/api/saas/llm/v1',
+    model: 'hunter-chat',
+    builtin: true,
+    local: false,
+    provider: 'Hunter 内置额度',
+    label: 'Hunter 内置额度 · hunter-chat',
+  },
   // 免费版只允许本机访问（I7），演示数据也照这个来
   webLanExposed: false,
   services: [
@@ -486,6 +497,9 @@ export const demoRuntime: RuntimeStatus = {
     apiKeyConfigured: true,
     llmSource: 'env',
     llmModel: 'hunter-chat',
+    llmConfigured: true,
+    llmBaseUrl: 'https://hunter.agentpit.io/api/saas/llm/v1',
+    llmEnvLocked: true,
     builtinQuota: true,
     dataSupplyConfigured: true,
     reason: null,
@@ -517,6 +531,78 @@ export const demoRuntime: RuntimeStatus = {
   apiKeyConfigured: true,
   hunterKeyPresent: true,
   installed: true,
+}
+
+/**
+ * 运行面板「当前模型」卡片的另外两档（v0.1.30 截图用）：
+ *
+ *   · `dashboard-model-own`  —— 自带云模型 DeepSeek，网页数据库里已配置；
+ *   · `dashboard-model-later` —— 还没选模型（稍后配置）。
+ *
+ * 两档都不再出现「申请官方 key」的推销横幅：没有官方 key 只是数据源卡上
+ * 中性写「akshare（免费来源）」「工具：未启用」。
+ */
+export const demoRuntimeOwnModel: RuntimeStatus = {
+  ...demoRuntime,
+  hunterKeyPresent: false,
+  quota: null,
+  apiKeyConfigured: false,
+  currentModel: {
+    configured: true,
+    source: 'db',
+    baseUrl: 'https://api.deepseek.com/v1',
+    model: 'deepseek-flash',
+    builtin: false,
+    local: false,
+    provider: 'DeepSeek',
+    label: 'DeepSeek · deepseek-flash',
+  },
+  upstream: {
+    reachable: true,
+    apiKeyConfigured: false,
+    llmSource: 'db',
+    llmModel: 'deepseek-flash',
+    llmConfigured: true,
+    llmBaseUrl: 'https://api.deepseek.com/v1',
+    llmEnvLocked: false,
+    builtinQuota: false,
+    dataSupplyConfigured: false,
+    reason: null,
+  },
+  dataSource: 'akshare（免费来源）',
+  dataSourceSub: '工具：未启用 · 自有数据源个数需登录后才能读',
+  env: demoRuntime.env.map((e) => (e.key === 'model' ? { ...e, value: '由网页管理' } : e)),
+}
+
+export const demoRuntimeLaterModel: RuntimeStatus = {
+  ...demoRuntime,
+  hunterKeyPresent: false,
+  quota: null,
+  currentModel: {
+    configured: false,
+    source: 'none',
+    baseUrl: '',
+    model: '',
+    builtin: false,
+    local: false,
+    provider: '',
+    label: '未配置',
+  },
+  upstream: {
+    reachable: true,
+    apiKeyConfigured: false,
+    llmSource: 'none',
+    llmModel: null,
+    llmConfigured: false,
+    llmBaseUrl: null,
+    llmEnvLocked: false,
+    builtinQuota: false,
+    dataSupplyConfigured: false,
+    reason: null,
+  },
+  dataSource: 'akshare（免费来源）',
+  dataSourceSub: '工具：未启用 · 自有数据源个数需登录后才能读',
+  env: demoRuntime.env.map((e) => (e.key === 'model' ? { ...e, value: null } : e)),
 }
 
 export const demoStartingServices: RuntimeStatus['services'] = [
@@ -1053,9 +1139,22 @@ export const demoRuntimeDown: RuntimeStatus = {
     apiKeyConfigured: null,
     llmSource: null,
     llmModel: null,
+    llmConfigured: null,
+    llmBaseUrl: null,
+    llmEnvLocked: null,
     builtinQuota: null,
     dataSupplyConfigured: null,
     reason: 'docker compose ps 问不出来',
+  },
+  currentModel: {
+    configured: false,
+    source: 'none',
+    baseUrl: '',
+    model: '',
+    builtin: false,
+    local: false,
+    provider: '',
+    label: '未配置',
   },
   // Docker 那一行如实说读不到（红线 1），别照抄一份版本号上去
   env: demoRuntime.env.map((e) => (e.key === 'docker' ? { ...e, value: null } : e)),

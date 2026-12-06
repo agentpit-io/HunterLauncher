@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Button } from '../components/Button'
 import { Card } from '../components/Card'
 import { EnvList } from '../components/EnvList'
@@ -47,7 +47,7 @@ const OUTBOUND = [
 ]
 
 export function Settings() {
-  const { t, locale, setLocale, setOverlay } = useStore()
+  const { t, locale, setLocale, setOverlay, settingsFocus, clearSettingsFocus } = useStore()
   const s = useAsync(() => ipc.readSettings(), [])
   const app = useAsync(() => ipc.appInfo(), [])
   const [probeNonce, setProbeNonce] = useState(0)
@@ -57,6 +57,15 @@ export function Settings() {
   const [showQueue, setShowQueue] = useState(false)
   const d = saved ?? s.data
   const reason = s.error ? `${s.error.code} · ${s.error.message}` : t.app.noDataReason
+
+  // v0.1.30：从运行面板那张「当前模型」卡片点进来时，直接滚到模型区块。
+  useEffect(() => {
+    if (settingsFocus !== 'model') return
+    document
+      .querySelector('[data-testid="settings-model-card"]')
+      ?.scrollIntoView({ block: 'start' })
+    clearSettingsFocus()
+  }, [settingsFocus, clearSettingsFocus])
 
   /** 改一项就落一次盘。写回 launcher.toml 是真的（M2 起不再是空函数）。 */
   async function patch(p: Partial<LauncherSettings>) {
@@ -631,7 +640,11 @@ function ModelCard({ settings, onDone }: { settings: LauncherSettings | null; on
   const [baseUrl, setBaseUrl] = useState('')
   const [model, setModel] = useState('')
   const [apiKey, setApiKey] = useState('')
+  // v0.1.30：设置页切换模型也默认保持「网页管理」，切换完由 Rust 把新模型
+  // 写进网页数据库；取消勾选才退回 .env 管理。
+  const [webManage, setWebManage] = useState(true)
   const [busy, setBusy] = useState(false)
+  const [syncing, setSyncing] = useState(false)
   const [msg, setMsg] = useState<string | null>(null)
 
   // 首次拿到设置时把当前模式同步过来（之后由用户自己切）
@@ -642,6 +655,7 @@ function ModelCard({ settings, onDone }: { settings: LauncherSettings | null; on
     setMode(current === 'own' ? 'own' : 'gateway')
     setBaseUrl(settings.modelBaseUrl)
     setModel(settings.modelName)
+    setWebManage(settings.modelWebManage)
   }
 
   async function doSwitch() {
@@ -651,8 +665,8 @@ function ModelCard({ settings, onDone }: { settings: LauncherSettings | null; on
       setMsg(
         await ipc.switchModel(
           mode === 'own'
-            ? { mode: 'own', baseUrl, model, apiKey, webManage: false }
-            : { mode: 'gateway', webManage: false },
+            ? { mode: 'own', baseUrl, model, apiKey, webManage }
+            : { mode: 'gateway', webManage },
         ),
       )
       // key 用完就从界面上抹掉，不在 React state 里长期留着（红线 2）
@@ -679,8 +693,28 @@ function ModelCard({ settings, onDone }: { settings: LauncherSettings | null; on
     }
   }
 
+  /**
+   * v0.1.30：**把当前模型写入网页**（幂等修复入口）。
+   *
+   * 网页里已经是同一个模型就直接返回；写不进数据库会自动降级写 `.env`，
+   * 返回值会如实说清楚走了哪条路。
+   */
+  async function doSync() {
+    setSyncing(true)
+    setMsg(null)
+    try {
+      const r = await ipc.syncModelToWeb()
+      setMsg([r.message, ...r.details].filter(Boolean).join(' '))
+      onDone()
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : String(e))
+    } finally {
+      setSyncing(false)
+    }
+  }
+
   return (
-    <Card>
+    <Card data-testid="settings-model-card" id="settings-model">
       <div className="text-md font-medium text-ink">{t.settings.sectionModel}</div>
       <div className="mt-[6px] text-xs text-muted">
         {t.settings.modelCurrent(
@@ -697,6 +731,15 @@ function ModelCard({ settings, onDone }: { settings: LauncherSettings | null; on
             {busy ? t.settings.modelClearing : t.settings.modelClearEnv}
           </Button>
         )}
+      </div>
+      {/* v0.1.30：切换模型时默认仍然允许网页里换模型。取消勾选才写死 .env。 */}
+      <div className="mt-[12px]" data-testid="model-web-manage">
+        <Checkbox on={webManage} onChange={setWebManage}>
+          <span className="text-sm font-medium text-ink">{t.settings.modelWebManage}</span>
+          <span className="mt-[2px] block text-xs leading-[1.55] text-muted">
+            {webManage ? t.settings.modelWebManageOn : t.settings.modelWebManageOff}
+          </span>
+        </Checkbox>
       </div>
       <div className="mt-[14px]">
         <SegmentedControl<'gateway' | 'own'>
@@ -727,13 +770,14 @@ function ModelCard({ settings, onDone }: { settings: LauncherSettings | null; on
         </div>
       )}
 
-      <div className="mt-[16px]">
+      <div className="mt-[16px] flex flex-wrap items-center gap-[10px]">
         <Button
           size="sm"
           variant="primary"
           data-testid="model-switch"
           disabled={
             busy ||
+            syncing ||
             (mode === 'own' &&
               (!baseUrl ||
                 !model ||
@@ -742,6 +786,16 @@ function ModelCard({ settings, onDone }: { settings: LauncherSettings | null; on
           onClick={() => void doSwitch()}
         >
           {busy ? t.settings.modelSwitching : t.settings.modelSwitch}
+        </Button>
+        {/* v0.1.30：修复入口 —— 幂等，随时可点。网页里已经是同一个模型就直接返回。 */}
+        <Button
+          size="sm"
+          variant="secondary"
+          data-testid="model-sync-web"
+          disabled={busy || syncing}
+          onClick={() => void doSync()}
+        >
+          {syncing ? t.settings.modelSyncing : t.settings.modelSyncWeb}
         </Button>
       </div>
       {msg && (

@@ -52,6 +52,7 @@ import type {
   LauncherUpdate,
   MissingEndpoint,
   ModelListResult,
+  ModelSyncOutcome,
   OfflineImport,
   OneClickFeedback,
   SelfCheckReview,
@@ -269,6 +270,9 @@ export async function runtimeStatus(): Promise<RuntimeStatus> {
     if (p === 'dashboard-lan') return demo.demoRuntimeLanExposed
     // I16 · P0-4：六个容器全都 exited —— 那两行说法不许再打架
     if (p === 'dashboard-stopped') return demo.demoRuntimeAllStopped
+    // v0.1.30：当前模型卡片的三种模式（gateway 是默认那一份）
+    if (p === 'dashboard-model-own') return demo.demoRuntimeOwnModel
+    if (p === 'dashboard-model-later') return demo.demoRuntimeLaterModel
     // R1：运行时问不出来 —— 一个服务都拿不到（`docker compose ps` 报了错）
     if (p === 'dashboard-runtime-down') return demo.demoRuntimeDown
     return demo.demoRuntime
@@ -436,6 +440,27 @@ export async function switchModel(choice: ModelChoice): Promise<string> {
 export async function clearModelEnv(): Promise<string> {
   if (DEMO) return '演示模式不真的清空 .env'
   return call<string>('clear_model_env')
+}
+
+/**
+ * **把当前模型写进网页**（v0.1.30）：幂等修复入口。
+ *
+ * 网页里已经是同一个模型时直接返回，不测试、不重建；写不进数据库会自动
+ * 降级写 `.env` 并重建服务。返回值说清楚走了哪条路。
+ */
+export async function syncModelToWeb(): Promise<ModelSyncOutcome> {
+  if (DEMO) {
+    return {
+      ok: true,
+      via: 'already-configured',
+      viaLabel: 'already-configured',
+      message: '演示模式：网页里已经配置了同一个模型。',
+      baseUrl: demo.demoRuntime.currentModel.baseUrl,
+      model: demo.demoRuntime.currentModel.model,
+      details: [],
+    }
+  }
+  return call<ModelSyncOutcome>('sync_model_to_web')
 }
 
 // ── 遥测（本地队列，默认不上报） ─────────────────────────────────────────

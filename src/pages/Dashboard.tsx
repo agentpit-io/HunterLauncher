@@ -21,8 +21,6 @@ import { bytes, duration, percent, shanghaiStamp, thousands } from '../lib/forma
 import { backupOverdue } from '../lib/danger'
 import { useStore } from '../state/context'
 
-const APPLY_URL = 'https://hunter.agentpit.io/dev/api-keys'
-
 /**
  * 运行面板 —— 视觉稿第 3 张。
  *
@@ -42,7 +40,7 @@ const APPLY_URL = 'https://hunter.agentpit.io/dev/api-keys'
  * 按总控规则红线 1，拿不到的数字宁可空着也不编 —— 演示数据模式下同样是「—」。
  */
 export function Dashboard() {
-  const { t, locale, send, setOverlay, state, notice, setNotice, boot } = useStore()
+  const { t, locale, send, setOverlay, openSettings, state, notice, setNotice, boot } = useStore()
   const rt = useAsync(() => ipc.runtimeStatus(), [])
   const [busy, setBusy] = useState<string | null>(null)
   const [note, setNote] = useState<string | null>(null)
@@ -367,6 +365,48 @@ export function Dashboard() {
         </div>
       </header>
 
+      {/*
+        v0.1.30：**主内容区必须能纵向滚动**。用户 2026-12-06 的截图里，
+        1440×900 窗口下最底下「今日对话 / 晨报 / 数据源」被窗口底部截断，
+        整页没有滚动条 —— 因为这一页原来是个 `flex` 列，下面的卡片被压扁、
+        外层 `overflow-hidden` 又把多出来的部分直接裁掉。
+        现在标题区固定，下面整块自己滚（底部留够安全间距，服务状态与卡片
+        都不会再被窗口边缘盖住）。
+      */}
+      <div
+        className="mt-[14px] min-h-0 flex-1 overflow-y-auto pb-[32px]"
+        data-testid="dashboard-scroll"
+      >
+        {/* v0.1.30：中性的「当前模型」卡片。
+            不推销官方 key，也不把「没有官方 key」当成错误 —— 只如实说现在
+            用的是什么模型，并给一个能直接改的入口。 */}
+        <Card className="shrink-0" data-testid="model-status-card">
+          <div className="flex items-center justify-between gap-4">
+            <div className="min-w-0">
+              <div className="text-xs leading-[1.4] text-muted">{t.dashboard.currentModel}</div>
+              <div
+                className="mt-[4px] truncate text-lg font-medium leading-[1.4] text-ink"
+                data-testid="current-model-label"
+              >
+                {d?.currentModel.label ?? t.app.noData}
+              </div>
+              <div className="mt-[4px] text-sm leading-[1.5] text-body">
+                {d && !d.currentModel.configured && d.currentModel.model
+                  ? t.dashboard.currentModelPending
+                  : t.dashboard.currentModelHint}
+              </div>
+            </div>
+            <Button
+              size="sm"
+              variant="secondary"
+              data-testid="open-model-settings"
+              onClick={() => openSettings('model')}
+            >
+              {t.dashboard.changeModel}
+            </Button>
+          </div>
+        </Card>
+
       {/* R1：**磁盘上装过，但运行时问不出来**（内置虚拟机 / Docker 没在跑，
           或者另一处的 Hunter 正占着同一个项目名）。
           排在所有提醒的最前面 —— 这种机器上「Hunter 到底装没装过」这件事本身
@@ -414,30 +454,12 @@ export function Dashboard() {
         </div>
       )}
 
-      {/* v0.1.26：没有官方 key 时把「缺什么」提前说清，不等用户在工具 / 走势预测上撞 403。
-          额度卡同时显示「—」并说明「未使用官方额度」，绝不显示 0。 */}
-      {d?.hunterKeyPresent === false && (
-        <div
-          className="mt-[14px] shrink-0 rounded-md border border-amber/45 bg-amber-soft px-4 py-3"
-          data-testid="no-hunter-key-banner"
-        >
-          <div className="text-sm font-medium text-amber-text">{t.dashboard.noKeyTitle}</div>
-          <div className="mt-[4px] text-sm leading-[1.5] text-body">{t.dashboard.noKeyBody}</div>
-          <div className="mt-[8px]">
-            <Button size="sm" variant="secondary" onClick={() => void ipc.openExternal(APPLY_URL)}>
-              {t.dashboard.noKeyApply}
-            </Button>
-          </div>
-        </div>
-      )}
-
-      {/* api 自报 key 有没有落进容器（M0 §3.1 的意外收获）。只有明确是 false 才提示，
-          读不到就什么都不说 —— 没读到不等于没配上（红线 1）。 */}
-      {d?.apiKeyConfigured === false && (
-        <div className="mt-[14px] shrink-0 rounded-md border border-danger/40 bg-card px-4 py-2.5 text-sm text-danger">
-          {t.dashboard.keyMissing}
-        </div>
-      )}
+      {/*
+        v0.1.30：**这里原来有一整块「未使用官方 key / 申请官方 key」的推销横幅，
+        以及一行红色的「api 自报没有读到 hunter key」。用户明确不要它们** ——
+        没有官方 key 不是故障，数据源卡上中性写事实就够了（akshare / 工具未启用）。
+        当前用什么模型由上方的「当前模型」卡片如实显示。
+      */}
 
       {/* 今日额度用完了（I3 回归实测撞出来的）。
           输入 key 那一页白纸黑字写着「额度用尽会明确提示，不会静默降级」，
@@ -608,7 +630,7 @@ export function Dashboard() {
       <ResourcePanel />
 
       {/* 四张统计卡 */}
-      <div className="mt-[18px] grid shrink-0 grid-cols-4 gap-gap">
+      <div className="mt-[18px] grid shrink-0 grid-cols-4 gap-gap" data-testid="dashboard-stats">
         <StatCard
           label={t.dashboard.cardQuota}
           value={
@@ -655,7 +677,10 @@ export function Dashboard() {
       </div>
 
       {/* 下半区：左 服务+日志，右 环境+按钮 */}
-      <div className="mt-gap grid min-h-0 flex-1 grid-cols-[3fr_2fr] gap-gap">
+      <div
+        className="mt-gap grid h-[clamp(320px,42vh,420px)] shrink-0 grid-cols-[3fr_2fr] gap-gap"
+        data-testid="dashboard-lower"
+      >
         <Card className="flex min-h-0 flex-col">
           <CardHead
             title={t.dashboard.services}
@@ -796,6 +821,7 @@ export function Dashboard() {
             </div>
           </div>
         </Card>
+      </div>
       </div>
 
       {/* I12 · R3：停止前问一句「顺便停运行环境吗」。
