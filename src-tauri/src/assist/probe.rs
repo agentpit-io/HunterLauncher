@@ -768,6 +768,8 @@ mod tests {
     /// 被 Hunter 自己占着的那几个绝不能再印成「空闲」。
     #[test]
     fn 端口一节分三类且自己占着的不写空闲() {
+        // `blank()` 会算一份内置安装事实（读 `HUNTER_HOME`），先隔离。
+        let _h = crate::paths::test_home("probe-ports");
         let mut r = blank();
         r.ports = vec![
             PortState {
@@ -819,6 +821,8 @@ mod tests {
     /// I4 的硬要求：送去网关的报文里 grep 不到 key。
     #[test]
     fn 报文里_grep_不到_key() {
+        // `builtin_install_facts()` 读 `HUNTER_HOME` 下的落地状态，需要隔离。
+        let _h = crate::paths::test_home("probe-secret-prompt");
         crate::redact::register_secret(FAKE);
         let r = Report {
             launcher_version: "0.1.4".into(),
@@ -879,6 +883,8 @@ mod tests {
 
     #[test]
     fn 读不到就写读不到不编数字() {
+        // `blank()` 会算一份内置安装事实（读 `HUNTER_HOME`），先隔离。
+        let _h = crate::paths::test_home("probe-read-missing");
         assert_eq!(tri(None), "读不到");
         assert_eq!(tri(Some(true)), "是");
         // 磁盘读不到时 to_prompt 里写「读不到」而不是 0
@@ -915,6 +921,9 @@ mod tests {
     /// 让人（和复核员）能在计划文案里对上出处。
     #[test]
     fn 证据里的清单数字与_manifest_计算一致() {
+        // macOS CI 上曾因并行测试改 `HUNTER_HOME`，`collect()` 与后面的
+        // `missing_items()` 读到了不同目录，出现 left=5 right=1。
+        let _h = crate::paths::test_home("probe-manifest-facts");
         let r = collect(Some("E_DOCKER_MISSING"), Some("测试"), Some("docker"));
         let f = &r.runtime_install;
         let items = crate::runtime::manifest::for_host();
@@ -944,6 +953,8 @@ mod tests {
     /// 这台机器上能跑的真实采集：只确认它**不 panic**、能产出非空报文、且过得了出口闸。
     #[test]
     fn 真采一份也要过出口闸() {
+        // 真实采集会读 `HUNTER_HOME` 下的落地文件，同样不能被并行测试换掉。
+        let _h = crate::paths::test_home("probe-real-collect");
         let r = collect(Some("E_DOCKER_MISSING"), Some("测试"), Some("docker"));
         let p = r.to_prompt();
         assert!(!p.is_empty());

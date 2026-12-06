@@ -687,6 +687,8 @@ mod tests {
     /// 清单事实的组件数与体积必须等于 manifest 的真实计算（不是另算一套）。
     #[test]
     fn 安装事实的数字来自清单() {
+        // 和 probe 里同一条断言：两次读磁盘之间不能被并行测试换掉 `HUNTER_HOME`。
+        let _h = crate::paths::test_home("chain-install-facts");
         let f = builtin_install_facts();
         let items = crate::runtime::manifest::for_host();
         let missing = builtin::missing_items();
