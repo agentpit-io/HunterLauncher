@@ -2354,8 +2354,11 @@ pub(crate) mod tests {
                 );
             }
             Err(e) => {
-                // Linux 上没有可用的系统级安装路线 —— 如实说没有，不是崩了
-                assert!(cfg!(not(target_os = "macos")), "{}", e.msg);
+                // Linux / Windows 上没有可用的系统级安装路线 —— 如实说没有，不是崩了
+                #[cfg(target_os = "macos")]
+                panic!("macOS 上不该没有系统级安装路线：{}", e.msg);
+                #[cfg(not(target_os = "macos"))]
+                assert!(e.msg.contains("没有"), "{}", e.msg);
             }
         }
         crate::runtime::chain::clear_builtin_failed();
