@@ -3,18 +3,37 @@ import { useStore } from '../state/context'
 import { stepperOf, type StepId, type StepStatus } from '../state/machine'
 import type { Dict } from '../i18n'
 
+/** 自定义步骤条用的一项；首次安装的步骤仍由状态机给出。 */
+export interface StepperItem {
+  id: string
+  title: string
+  sub?: string
+  status: StepStatus
+}
+
 /**
  * 左侧竖向步骤条（视觉稿第 1、2 张）。宽 250px，底色比内容区深一点（#0b0f1a）。
  * 三种点：当前=金色实心、已完成=灰蓝实心、未到=空心描边；点之间用 1px 竖线连起来。
+ *
+ * 传 `steps` 时渲染调用方给的步骤（0.1.33 的模型设置向导用它）；
+ * 不传时仍按状态机渲染首次安装流程，行为不变。
  */
-export function Stepper({ subtitles }: { subtitles: Partial<Record<StepId, string>> }) {
+export function Stepper({
+  subtitles,
+  steps: customSteps,
+}: {
+  subtitles?: Partial<Record<StepId, string>>
+  steps?: StepperItem[]
+}) {
   const { state, t } = useStore()
-  const steps = stepperOf(state)
-  // I5：「Docker」与「拉取镜像」不再是独立步骤（都并进了「自动安装」），
-  // 那两条随实时数据变化的副标题也跟着去了自动安装页的过程流里 ——
-  // 同一个事实在两处显示、还各有一套取数逻辑，是迟早要对不上的。
-  const auto: Partial<Record<StepId, string>> = {}
-
+  const steps: StepperItem[] = customSteps
+    ? customSteps
+    : stepperOf(state).map((s) => ({
+        id: s.id,
+        title: t.steps[s.id].title,
+        sub: subtitles?.[s.id] ?? defaultSub(t, s.id),
+        status: s.status,
+      }))
   return (
     <aside className="relative flex w-[var(--hl-sidebar-w)] shrink-0 flex-col overflow-hidden border-r border-line bg-sidebar">
       <div className="flex items-center gap-3 px-6 pt-[26px]">
@@ -31,8 +50,8 @@ export function Stepper({ subtitles }: { subtitles: Partial<Record<StepId, strin
             key={s.id}
             status={s.status}
             last={i === steps.length - 1}
-            title={t.steps[s.id].title}
-            sub={subtitles[s.id] ?? auto[s.id] ?? defaultSub(t, s.id)}
+            title={s.title}
+            sub={s.sub ?? ''}
           />
         ))}
       </nav>

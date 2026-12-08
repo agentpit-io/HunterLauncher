@@ -1,28 +1,26 @@
 import { useMemo, useState } from 'react'
 import { Button, ChevronRight, LinkButton } from '../components/Button'
+import { DetectResult } from '../components/DetectResult'
 import { Checkbox, Field, TextInput } from '../components/Field'
-import { CheckCircle, Spinner } from '../components/Icons'
+import { Spinner } from '../components/Icons'
+import { PresetCard } from '../components/ModelPresetCard'
 import { OfflineImport } from '../components/OfflineImport'
 import { WizardLayout } from '../components/WizardLayout'
 import { useStore } from '../state/context'
 import { useAsync } from '../lib/useAsync'
 import * as ipc from '../lib/ipc'
-import { PROVIDER_BY_ID, LOCAL_IDS, PROVIDER_IDS, notesOf } from '../lib/presets'
-import type { OwnKeyCheck, ProbeItem, ProviderPreset } from '../lib/types'
-
-/** P1：十个用途。变量名与 Rust 的 `config::AGENT_MODEL_KEYS` 逐字一致。 */
-const ROLES = [
-  { key: 'ASSISTANT_MODEL_CHAT', id: 'chat' },
-  { key: 'ASSISTANT_MODEL_ROUTE', id: 'route' },
-  { key: 'ASSISTANT_MODEL_COMPRESS', id: 'compress' },
-  { key: 'AGENT_MODEL_ROUTER', id: 'router' },
-  { key: 'AGENT_MODEL_ROUTE_LITE', id: 'routeLite' },
-  { key: 'AGENT_SUB_WL_MODEL', id: 'subWl' },
-  { key: 'AGENT_SUB_PORT_MODEL', id: 'subPort' },
-  { key: 'AGENT_SUB_EVENT_MODEL', id: 'subEvent' },
-  { key: 'AGENT_SUB_RESEARCH_MODEL', id: 'subResearch' },
-  { key: 'SIGNAL_ANALYSIS_MODEL', id: 'signal' },
-] as const
+import { PROVIDER_BY_ID, LOCAL_IDS, notesOf } from '../lib/presets'
+import {
+  BUILTIN_ID,
+  LATER_ID,
+  ROLES,
+  buildModelChoice,
+  canReuseKey as canReuseSavedKey,
+  localOf,
+  providersOf,
+  suggestedSanitize as suggestedSanitizeFor,
+} from '../lib/model-choice'
+import type { OwnKeyCheck, ProviderPreset } from '../lib/types'
 
 /**
  * 选择模型页（v0.1.26 预设化）。
@@ -74,15 +72,15 @@ export function Model() {
   const selected = selectedEdit ?? defaultSelected
 
   const preset = PROVIDER_BY_ID[selected]
-  const isBuiltin = selected === 'hunter-builtin'
-  const isLater = selected === 'later'
+  const isBuiltin = selected === BUILTIN_ID
+  const isLater = selected === LATER_ID
   const isCustomLike = preset?.kind === 'aggregator' || preset?.kind === 'custom'
   // 上次那一套配置只在「还是同一个预设」时沿用；换了一家就回到新预设的默认值
   const saved = !!d?.modelBaseUrl && (!d?.modelPresetId || d.modelPresetId === selected)
   const baseUrl = baseEdit ?? (saved ? (d?.modelBaseUrl ?? '') : (preset?.baseUrl ?? ''))
   const model = modelEdit ?? (saved && d?.modelName ? d.modelName : (preset?.modelHint ?? ''))
-  const local = preset?.kind === 'local' || isLocalUrl(baseUrl)
-  const suggestedSanitize = (preset?.sanitize ?? false) || /deepseek/i.test(model)
+  const local = localOf(preset, baseUrl)
+  const suggestedSanitize = suggestedSanitizeFor(preset, model)
   const effectiveSanitize = sanitizeTouched ? sanitize : suggestedSanitize
   const webManage = webEdit ?? d?.modelWebManage ?? true
   const agents = agentsEdit ?? d?.modelAgentModels ?? {}
@@ -111,22 +109,16 @@ export function Model() {
 
   /** 当前这一张卡对应的请求体（检测与保存共用，保证「看到的」与「存的」是同一套）。 */
   function choice() {
-    if (isBuiltin) {
-      // 官方额度由网关侧分好 hunter-chat / hunter-deep，按用途模型这块是隐藏的；
-      // 别把之前选自带模型时填的用途残留带进网关配置。
-      return { mode: 'gateway' as const, webManage, agentModels: {} }
-    }
-    if (isLater) return { mode: 'later' as const }
-    return {
-      mode: 'own' as const,
+    return buildModelChoice({
+      selected,
+      preset,
       baseUrl,
       model,
       apiKey,
-      presetId: selected,
       sanitize: effectiveSanitize,
       webManage,
       agentModels: agents,
-    }
+    })
   }
 
   async function readModels() {
@@ -178,14 +170,12 @@ export function Model() {
   const ownReady =
     !isBuiltin && !isLater && baseUrl.trim() !== '' && model.trim() !== '' && (local || apiKey.trim() !== '')
   // 上次在 .env 里留着的那把模型 key：界面上看不见明文，但可以「不重填」直接用
-  const canReuseKey = !!d?.modelEnvLocked && d?.modelBaseUrl === baseUrl
+  const canReuseKey = canReuseSavedKey(d, baseUrl)
   const nextDisabled =
     busy || (isBuiltin && !hasKey) || (!isBuiltin && !isLater && !ownReady && !canReuseKey)
 
-  const providers = useMemo(
-    () => PROVIDER_IDS.map((id) => PROVIDER_BY_ID[id]).filter((p): p is ProviderPreset => !!p),
-    [],
-  )
+  const cnProviders = useMemo(() => providersOf('cn'), [])
+  const globalProviders = useMemo(() => providersOf('global'), [])
   const locals = useMemo(
     () => LOCAL_IDS.map((id) => PROVIDER_BY_ID[id]).filter((p): p is ProviderPreset => !!p),
     [],
@@ -237,11 +227,28 @@ export function Model() {
         />
       </div>
 
-      {/* 2 · 常见服务商 */}
+      {/* 2 · 国内服务商（0.1.33 起按 region 分组，国内在前） */}
       <div className="mt-[22px]">
-        <div className="mb-[10px] text-sm font-medium text-ink">{t.model.providerGroup}</div>
-        <div className="grid grid-cols-4 gap-[10px]">
-          {providers.map((p) => (
+        <div className="mb-[10px] text-sm font-medium text-ink">{t.model.cnGroup}</div>
+        <div className="grid grid-cols-2 gap-[10px] lg:grid-cols-3">
+          {cnProviders.map((p) => (
+            <PresetCard
+              key={p.id}
+              preset={p}
+              selected={selected === p.id}
+              notes={notesOf(p, locale)}
+              onSelect={() => choose(p.id)}
+              testId={`model-preset-${p.id}`}
+            />
+          ))}
+        </div>
+      </div>
+
+      {/* 3 · 海外服务商 */}
+      <div className="mt-[22px]">
+        <div className="mb-[10px] text-sm font-medium text-ink">{t.model.globalGroup}</div>
+        <div className="grid grid-cols-2 gap-[10px] lg:grid-cols-3">
+          {globalProviders.map((p) => (
             <PresetCard
               key={p.id}
               preset={p}
@@ -471,128 +478,4 @@ export function Model() {
       )}
     </WizardLayout>
   )
-}
-
-function DetectResult({ t, test }: { t: ReturnType<typeof useStore>['t']; test: OwnKeyCheck }) {
-  const rows: { label: string; item: ProbeItem }[] = [
-    { label: t.model.checkConnectivity, item: test.connectivity },
-    { label: t.model.checkChat, item: test.chat },
-    { label: t.model.checkTools, item: test.tools },
-  ]
-  return (
-    <div className="mt-[14px] rounded-md border border-line bg-window px-4 py-3" data-testid="model-detect-result">
-      <div className={`text-sm font-medium ${test.ok ? 'text-ok' : 'text-danger'}`}>
-        {test.ok ? t.model.detectOk : t.model.detectFail}
-      </div>
-      <ul className="mt-[8px] flex flex-col gap-[6px]">
-        {rows.map(({ label, item }) => (
-          <li key={label} className="flex items-start gap-2 text-xs leading-[1.5]">
-            <span
-              className={`mt-[2px] inline-flex size-[14px] shrink-0 items-center justify-center rounded-full ${
-                item.skipped
-                  ? 'border border-line text-muted'
-                  : item.ok
-                    ? 'bg-ok/15 text-ok'
-                    : 'bg-danger/15 text-danger'
-              }`}
-            >
-              {item.skipped ? '–' : item.ok ? '✓' : '✕'}
-            </span>
-            <span className="min-w-0">
-              <span className="text-body">{label}</span>
-              <span className="ml-2 text-muted">
-                {item.skipped ? t.model.checkSkipped : item.message}
-              </span>
-              {!item.skipped && item.elapsedMs > 0 && (
-                <span className="ml-2 tnum text-muted">{item.elapsedMs} ms</span>
-              )}
-            </span>
-          </li>
-        ))}
-      </ul>
-      {test.local && <div className="mt-[8px] text-xs text-muted">{t.model.localDetectNote}</div>}
-    </div>
-  )
-}
-
-function PresetCard({
-  preset,
-  selected,
-  disabled = false,
-  disabledText,
-  notes,
-  onSelect,
-  testId,
-  wide = false,
-}: {
-  preset: ProviderPreset
-  selected: boolean
-  disabled?: boolean
-  disabledText?: string
-  notes: string[]
-  onSelect: () => void
-  testId: string
-  wide?: boolean
-}) {
-  return (
-    <div
-      role="radio"
-      tabIndex={disabled ? -1 : 0}
-      aria-checked={selected}
-      aria-disabled={disabled}
-      data-testid={testId}
-      onClick={disabled ? undefined : onSelect}
-      onKeyDown={(e) => {
-        if (disabled) return
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault()
-          onSelect()
-        }
-      }}
-      className={`rounded-lg border bg-card p-4 text-left transition-colors duration-150 ${
-        disabled
-          ? 'cursor-not-allowed border-line opacity-50'
-          : selected
-            ? 'cursor-pointer border-amber/60'
-            : 'cursor-pointer border-line hover:border-line-strong'
-      }`}
-    >
-      <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0">
-          <div className="text-md font-medium text-ink">{preset.title}</div>
-          <div className="mt-[3px] text-xs text-muted">{preset.vendor}</div>
-        </div>
-        {selected && !disabled && <CheckCircle size={15} className="mt-[2px] shrink-0 text-amber" />}
-      </div>
-      {preset.baseUrl && (
-        <div className={`mt-[8px] break-all font-mono text-xs leading-[1.45] text-muted ${wide ? '' : 'line-clamp-2'}`}>
-          {preset.baseUrl}
-        </div>
-      )}
-      {notes.length > 0 && (
-        <ul className={`mt-[8px] flex flex-col gap-[4px] ${wide ? '' : 'line-clamp-3'}`}>
-          {notes.slice(0, wide ? 4 : 2).map((n) => (
-            <li key={n} className="text-xs leading-[1.5] text-body">
-              · {n}
-            </li>
-          ))}
-        </ul>
-      )}
-      {disabled && disabledText && <div className="mt-[8px] text-xs text-amber-text">{disabledText}</div>}
-    </div>
-  )
-}
-
-function isLocalUrl(url: string): boolean {
-  const host = url.split('://')[1]?.split('/')[0]?.split(':')[0]?.toLowerCase() ?? ''
-  if (!host) return false
-  if (host === 'localhost' || host === 'host.docker.internal' || host === '::1') return true
-  if (host.endsWith('.local') || host.endsWith('.internal')) return true
-  if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host)) return true
-  const m = /^172\.(\d+)\./.exec(host)
-  if (m) {
-    const n = Number(m[1])
-    if (n >= 16 && n <= 31) return true
-  }
-  return false
 }

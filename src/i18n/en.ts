@@ -481,6 +481,8 @@ const en: Dict = {
     builtinGroup: 'Official built-in quota',
     builtinNeedsKey: 'Requires an official key; you can also pick one of the providers below.',
     providerGroup: 'Common providers',
+    cnGroup: 'Providers in mainland China',
+    globalGroup: 'Overseas providers',
     localGroup: 'Local models (Ollama / vLLM)',
     aggregateGroup: 'Aggregator / custom / configure later',
     laterTitle: 'Configure later',
@@ -544,6 +546,54 @@ const en: Dict = {
     ownSanitizeHint: 'Detected from the BASE_URL; you do not need to tick it',
     ownSanitizeAuto: 'LLM_SCHEMA_SANITIZE=1 enabled automatically (DeepSeek detected)',
     checking: 'Connecting…',
+  },
+  modelSettings: {
+    title: 'Model settings',
+    intro:
+      'Three steps to change the model: choose a provider, enter the address and key, then run a real check. Only a passing check is written to the configuration and applied by recreating services.',
+    current: (mode: string, model: string) => `Current model: ${mode} · ${model}`,
+    currentUnset: 'Current model: not configured yet. Choose a provider and save to apply it.',
+    modeGateway: 'official built-in quota',
+    modeOwn: 'own key',
+    loadFailed: (reason: string) => `Could not read the current model settings: ${reason}`,
+    step1: 'Choose a provider',
+    step1Sub: 'China / overseas / local / custom',
+    step2: 'Configure and check',
+    step2Sub: 'Address, model, key and three checks',
+    step3: 'Save and apply',
+    step3Sub: 'Write config and recreate services',
+    otherGroup: 'Third-party platforms and custom',
+    changeProvider: 'Choose another',
+    builtinNote: (base: string, model: string) =>
+      `The official built-in quota uses the fixed gateway address ${base} and model ${model}; no key is needed.`,
+    keyReuseHint:
+      'A saved key for this address is still in .env, so you can check and save without re-entering it.',
+    detectNeeded: 'Run a check first: all three items must pass before continuing.',
+    summaryTitle: 'What will be saved',
+    summaryProvider: 'Provider',
+    summaryBase: 'Address',
+    summaryModel: 'Model',
+    summaryKey: 'Key',
+    summarySchema: 'Schema sanitizing',
+    summaryWeb: 'Changeable in the web UI',
+    summaryAgents: 'Models per purpose',
+    agentsNone: 'Follow the gateway',
+    agentsCount: (n: number) => (n > 0 ? `${n} specified` : 'All follow the main model'),
+    keyStates: {
+      filled: 'Entered now',
+      reused: 'Reusing the saved key',
+      local: 'Local model, no key needed',
+      missing: 'Not entered',
+    },
+    save: 'Save and apply',
+    saving: 'Saving…',
+    progress:
+      'Writing configuration and recreating api / opencode / llm-shim; this takes tens of seconds…',
+    saveHint:
+      'Saving sends a real check first; on success it writes launcher.toml and .env, then recreates api / opencode / llm-shim.',
+    successTitle: 'The model has been switched',
+    failureTitle: 'This save did not succeed',
+    editAgain: 'Back to edit',
   },
   pull: {
     title: 'Pulling images',
@@ -666,7 +716,8 @@ const en: Dict = {
     ownModel: 'Own model',
     // v0.1.30: a neutral "current model" card replaces the official-key promo.
     currentModel: 'Current model',
-    currentModelHint: 'You can change the model at any time — use the button on the right.',
+    currentModelHint:
+      'You can change the model at any time — use the button on the right to open model settings.',
     currentModelPending:
       'This model is not in the web configuration yet — use the button on the right to sync it, or pick another one.',
     changeModel: 'Change model settings',
@@ -923,6 +974,8 @@ const en: Dict = {
       'The model is written into .env, so the web UI is locked; change it in launcher Settings later.',
     modelSyncWeb: 'Write current model into the web UI',
     modelSyncing: 'Writing to the web UI…',
+    openModelSettings: 'Open model settings',
+    modelEntryHint: 'The model can be changed at any time; open the wizard below.',
     unlockTitle: 'Unlock data and tools',
     unlockBody:
       'No official key is configured: market data, tool calling, the SKILL marketplace and Kronos forecasts are disabled.',

@@ -163,6 +163,9 @@ function initialOverlay(): Overlay {
     return 'update'
   }
   if (page === 'logs-uploaded') return 'logs'
+  // 0.1.33：独立模型设置向导。演示页面用 `model-settings` / `model-settings-2` /
+  // `model-settings-3` 直接打开它（截图脚本用），真实环境由两个入口按钮打开。
+  if (page === 'model-settings' || page?.startsWith('model-settings-')) return 'modelSettings'
   return page === 'settings' || page === 'logs' || page === 'feedback' || page === 'update'
     ? page
     : null
@@ -173,8 +176,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // 演示模式固定中文，截图才对得上视觉稿；正常模式按系统语言猜一个初值
   const [locale, setLocale] = useState<Locale>(() => (DEMO ? 'zh-CN' : guessLocale()))
   const [overlay, setOverlay] = useState<Overlay>(initialOverlay)
-  // v0.1.30：打开设置页时要定位到哪一块（目前只有「模型」）。
-  const [settingsFocus, setSettingsFocus] = useState<'model' | null>(null)
+  // 0.1.33：模型设置向导从哪一页打开 —— 关闭时回那一页，不是一律回运行面板。
+  const [modelSettingsFrom, setModelSettingsFrom] = useState<'settings' | 'dashboard' | null>(() =>
+    demoPage()?.startsWith('model-settings') ? 'dashboard' : null,
+  )
+  // 模型保存成功后自增；运行面板据此重新读一次真实状态。
+  const [modelRevision, setModelRevision] = useState(0)
   // 「刚才其实已经好了」那句话，跨页带一下（I11 · U1）
   const [notice, setNotice] = useState<string | null>(null)
   // 开机那一次复查的结果（I12 · R1）。「正在检查」页与「检测到上次的数据」页都读它
@@ -254,12 +261,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       t: dictOf(locale),
       overlay,
       setOverlay,
-      openSettings: (focus) => {
-        setSettingsFocus(focus ?? null)
-        setOverlay('settings')
+      openModelSettings: (from) => {
+        setModelSettingsFrom(from)
+        setOverlay('modelSettings')
       },
-      settingsFocus,
-      clearSettingsFocus: () => setSettingsFocus(null),
+      closeModelSettings: () => {
+        // 回到来源页；来源没记下来时回运行面板（状态机决定的页面）。
+        setOverlay(modelSettingsFrom === 'settings' ? 'settings' : null)
+        setModelSettingsFrom(null)
+      },
+      modelSettingsFrom,
+      modelRevision,
+      markModelChanged: () => setModelRevision((n) => n + 1),
       demo: DEMO,
       notice,
       setNotice,
@@ -270,7 +283,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setLogUploadTrigger((n) => n + 1)
       },
     }),
-    [state, locale, overlay, settingsFocus, notice, boot, logUploadTrigger],
+    [state, locale, overlay, modelSettingsFrom, modelRevision, notice, boot, logUploadTrigger],
   )
 
   return <StoreCtx.Provider value={value}>{children}</StoreCtx.Provider>

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { Button } from '../components/Button'
 import { Card } from '../components/Card'
 import { EnvList } from '../components/EnvList'
@@ -47,7 +47,7 @@ const OUTBOUND = [
 ]
 
 export function Settings() {
-  const { t, locale, setLocale, setOverlay, settingsFocus, clearSettingsFocus } = useStore()
+  const { t, locale, setLocale, setOverlay } = useStore()
   const s = useAsync(() => ipc.readSettings(), [])
   const app = useAsync(() => ipc.appInfo(), [])
   const [probeNonce, setProbeNonce] = useState(0)
@@ -57,15 +57,6 @@ export function Settings() {
   const [showQueue, setShowQueue] = useState(false)
   const d = saved ?? s.data
   const reason = s.error ? `${s.error.code} · ${s.error.message}` : t.app.noDataReason
-
-  // v0.1.30：从运行面板那张「当前模型」卡片点进来时，直接滚到模型区块。
-  useEffect(() => {
-    if (settingsFocus !== 'model') return
-    document
-      .querySelector('[data-testid="settings-model-card"]')
-      ?.scrollIntoView({ block: 'start' })
-    clearSettingsFocus()
-  }, [settingsFocus, clearSettingsFocus])
 
   /** 改一项就落一次盘。写回 launcher.toml 是真的（M2 起不再是空函数）。 */
   async function patch(p: Partial<LauncherSettings>) {
@@ -628,56 +619,21 @@ function RegistryCard({
 }
 
 /**
- * 模型模式切换（里程碑 M3 第 3 项）。
+ * 模型区域现在只是「状态 + 入口」（0.1.33）。
  *
- * 点「切换」会走 Rust 的 `switch_model`：先真发一次请求验连通性，通过之后重写 `.env`
- * 并 `up -d --force-recreate api opencode llm-shim`，再等这三个服务健康。
- * **要几十秒**，所以按钮按下去之后一直显示「正在重写 .env 并重建容器…」直到 Rust 回话。
+ * 具体表单搬到了独立的 `ModelSettings` 向导：从运行面板或这里进去都是整页三步，
+ * 不再在这个统一设置页里摆 BASE_URL / 模型名 / key。
+ * 这里只保留当前状态，以及 v0.1.30 的两个修复动作：
+ *   · 「把当前模型写入网页」—— 幂等，网页里已经是同一个模型就直接返回；
+ *   · env 锁定时的「改为网页管理」—— 清空 .env 的 LLM_* 并重建服务。
  */
 function ModelCard({ settings, onDone }: { settings: LauncherSettings | null; onDone: () => void }) {
-  const { t } = useStore()
-  const [mode, setMode] = useState<'gateway' | 'own'>('gateway')
-  const [baseUrl, setBaseUrl] = useState('')
-  const [model, setModel] = useState('')
-  const [apiKey, setApiKey] = useState('')
-  // v0.1.30：设置页切换模型也默认保持「网页管理」，切换完由 Rust 把新模型
-  // 写进网页数据库；取消勾选才退回 .env 管理。
-  const [webManage, setWebManage] = useState(true)
+  const { t, openModelSettings } = useStore()
   const [busy, setBusy] = useState(false)
   const [syncing, setSyncing] = useState(false)
   const [msg, setMsg] = useState<string | null>(null)
 
-  // 首次拿到设置时把当前模式同步过来（之后由用户自己切）
   const current = settings?.modelMode ?? 'gateway'
-  const [synced, setSynced] = useState(false)
-  if (settings && !synced) {
-    setSynced(true)
-    setMode(current === 'own' ? 'own' : 'gateway')
-    setBaseUrl(settings.modelBaseUrl)
-    setModel(settings.modelName)
-    setWebManage(settings.modelWebManage)
-  }
-
-  async function doSwitch() {
-    setBusy(true)
-    setMsg(null)
-    try {
-      setMsg(
-        await ipc.switchModel(
-          mode === 'own'
-            ? { mode: 'own', baseUrl, model, apiKey, webManage }
-            : { mode: 'gateway', webManage },
-        ),
-      )
-      // key 用完就从界面上抹掉，不在 React state 里长期留着（红线 2）
-      setApiKey('')
-      onDone()
-    } catch (e) {
-      setMsg(e instanceof Error ? e.message : String(e))
-    } finally {
-      setBusy(false)
-    }
-  }
 
   /** v0.1.26：清空 .env 里的 LLM_*，让网页向导重新可写。 */
   async function doClearEnv() {
@@ -716,76 +672,43 @@ function ModelCard({ settings, onDone }: { settings: LauncherSettings | null; on
   return (
     <Card data-testid="settings-model-card" id="settings-model">
       <div className="text-md font-medium text-ink">{t.settings.sectionModel}</div>
-      <div className="mt-[6px] text-xs text-muted">
+      <div className="mt-[6px] text-sm leading-[1.5] text-ink-2" data-testid="settings-model-status">
         {t.settings.modelCurrent(
-          current === 'own' ? t.settings.modelOwn : current === 'later' ? t.settings.modelLater : t.settings.modelGateway,
+          current === 'own'
+            ? t.settings.modelOwn
+            : current === 'later'
+              ? t.settings.modelLater
+              : t.settings.modelGateway,
           settings?.modelName || '—',
         )}
       </div>
+      <div className="mt-[6px] text-xs leading-[1.6] text-muted">{t.settings.modelEntryHint}</div>
+
       {/* v0.1.26：上游的规则是「环境变量非空 → 网页配置被锁」。这里主动说出来，
           并给一个「改为网页管理」的一键操作（清空三项 + 重建三个服务）。 */}
       <div className="mt-[10px] flex flex-wrap items-center gap-3 text-xs leading-[1.6] text-muted" data-testid="model-env-lock">
         <span>{settings?.modelEnvLocked ? t.settings.modelLocked : t.settings.modelUnlocked}</span>
         {settings?.modelEnvLocked && (
-          <Button size="sm" variant="secondary" disabled={busy} onClick={() => void doClearEnv()} data-testid="model-clear-env">
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={busy || syncing}
+            onClick={() => void doClearEnv()}
+            data-testid="model-clear-env"
+          >
             {busy ? t.settings.modelClearing : t.settings.modelClearEnv}
           </Button>
         )}
       </div>
-      {/* v0.1.30：切换模型时默认仍然允许网页里换模型。取消勾选才写死 .env。 */}
-      <div className="mt-[12px]" data-testid="model-web-manage">
-        <Checkbox on={webManage} onChange={setWebManage}>
-          <span className="text-sm font-medium text-ink">{t.settings.modelWebManage}</span>
-          <span className="mt-[2px] block text-xs leading-[1.55] text-muted">
-            {webManage ? t.settings.modelWebManageOn : t.settings.modelWebManageOff}
-          </span>
-        </Checkbox>
-      </div>
-      <div className="mt-[14px]">
-        <SegmentedControl<'gateway' | 'own'>
-          value={mode}
-          testIdPrefix="model-mode"
-          onChange={setMode}
-          options={[
-            { id: 'gateway', label: t.settings.modelGateway },
-            { id: 'own', label: t.settings.modelOwn },
-          ]}
-        />
-      </div>
-      <div className="mt-[10px] text-xs leading-[1.6] text-muted">
-        {mode === 'own' ? t.settings.modelOwnHint : t.settings.modelGatewayHint}
-      </div>
-
-      {mode === 'own' && (
-        <div className="mt-[14px] flex flex-col gap-[12px]">
-          <Field label={t.settings.modelBaseUrl}>
-            <TextInput value={baseUrl} onChange={setBaseUrl} mono placeholder="https://api.deepseek.com/v1" />
-          </Field>
-          <Field label={t.settings.modelName}>
-            <TextInput value={model} onChange={setModel} mono placeholder="deepseek-chat" />
-          </Field>
-          <Field label={t.settings.modelApiKey}>
-            <TextInput value={apiKey} onChange={setApiKey} password placeholder="sk-…" />
-          </Field>
-        </div>
-      )}
 
       <div className="mt-[16px] flex flex-wrap items-center gap-[10px]">
         <Button
           size="sm"
           variant="primary"
-          data-testid="model-switch"
-          disabled={
-            busy ||
-            syncing ||
-            (mode === 'own' &&
-              (!baseUrl ||
-                !model ||
-                (!apiKey && !isLocalUrl(baseUrl) && settings?.modelBaseUrl !== baseUrl)))
-          }
-          onClick={() => void doSwitch()}
+          onClick={() => openModelSettings('settings')}
+          data-testid="settings-open-model-settings"
         >
-          {busy ? t.settings.modelSwitching : t.settings.modelSwitch}
+          {t.settings.openModelSettings}
         </Button>
         {/* v0.1.30：修复入口 —— 幂等，随时可点。网页里已经是同一个模型就直接返回。 */}
         <Button
@@ -1318,15 +1241,4 @@ function MonitorCard({ t }: { t: ReturnType<typeof useStore>['t'] }) {
       )}
     </Card>
   )
-}
-
-/** 本机 / 私有网段：允许空 key（与 Rust 的 `gateway::is_local_base` 同一口径）。 */
-function isLocalUrl(url: string): boolean {
-  const host = url.split('://')[1]?.split('/')[0]?.split(':')[0]?.toLowerCase() ?? ''
-  if (!host) return false
-  if (host === 'localhost' || host === 'host.docker.internal' || host === '::1') return true
-  if (host.endsWith('.local') || host.endsWith('.internal')) return true
-  if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host)) return true
-  const m = /^172\.(\d+)\./.exec(host)
-  return !!m && Number(m[1]) >= 16 && Number(m[1]) <= 31
 }

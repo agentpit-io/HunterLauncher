@@ -40,8 +40,10 @@ import { useStore } from '../state/context'
  * 按总控规则红线 1，拿不到的数字宁可空着也不编 —— 演示数据模式下同样是「—」。
  */
 export function Dashboard() {
-  const { t, locale, send, setOverlay, openSettings, state, notice, setNotice, boot } = useStore()
-  const rt = useAsync(() => ipc.runtimeStatus(), [])
+  const { t, locale, send, setOverlay, openModelSettings, modelRevision, state, notice, setNotice, boot } =
+    useStore()
+  // 模型保存后 modelRevision 自增；回到面板时重新读一次真实状态，不显示旧模型名。
+  const rt = useAsync(() => ipc.runtimeStatus(), [modelRevision])
   const [busy, setBusy] = useState<string | null>(null)
   const [note, setNote] = useState<string | null>(null)
   const [showMissing, setShowMissing] = useState(false)
@@ -400,7 +402,7 @@ export function Dashboard() {
               size="sm"
               variant="secondary"
               data-testid="open-model-settings"
-              onClick={() => openSettings('model')}
+              onClick={() => openModelSettings('dashboard')}
             >
               {t.dashboard.changeModel}
             </Button>

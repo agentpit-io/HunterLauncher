@@ -3,8 +3,11 @@ import type { Event, State } from './machine'
 import type { Dict, Locale } from '../i18n'
 import type { BootState } from '../lib/types'
 
-/** 叠在状态机之上的「抽屉页」：设置 / 日志 / 反馈 / 更新 / 备份与恢复。关掉就回到状态机决定的页面。 */
-export type Overlay = 'settings' | 'logs' | 'feedback' | 'update' | 'backup' | null
+/**
+ * 叠在状态机之上的「抽屉页」：设置 / 日志 / 反馈 / 更新 / 备份与恢复 / 模型设置。
+ * 关掉就回到状态机决定的页面。
+ */
+export type Overlay = 'settings' | 'logs' | 'feedback' | 'update' | 'backup' | 'modelSettings' | null
 
 export interface Store {
   state: State
@@ -15,15 +18,22 @@ export interface Store {
   overlay: Overlay
   setOverlay: (o: Overlay) => void
   /**
-   * 打开设置页并定位到某一区域（v0.1.30）。
+   * 打开独立的模型设置向导（0.1.33）。
    *
-   * 运行面板「修改模型设置」按钮用它 —— 点下去必须直接到模型那一块，
-   * 而不是让用户自己在设置页里再找一遍。
+   * `from` 记录用户是从哪一页进来的：关闭向导时回到那一页，
+   * 不一律回运行面板（从设置页进来的人会觉得自己被赶走了）。
    */
-  openSettings: (focus?: 'model') => void
-  /** 本次打开设置页要定位的区域；Settings 消费一次后置空。 */
-  settingsFocus: 'model' | null
-  clearSettingsFocus: () => void
+  openModelSettings: (from: 'settings' | 'dashboard') => void
+  /** 按 `modelSettingsFrom` 回到来源页；成功保存后也用它。 */
+  closeModelSettings: () => void
+  /** 本次向导的来源页；只在向导打开期间有意义。 */
+  modelSettingsFrom: 'settings' | 'dashboard' | null
+  /**
+   * 模型成功保存后自增。运行面板把它放进 `useAsync` 的依赖里，
+   * 回到面板时重新读一次真实状态，而不是继续显示旧的模型名。
+   */
+  modelRevision: number
+  markModelChanged: () => void
   demo: boolean
   /**
    * 一句要带到下一页去的话（I11 · U1）。

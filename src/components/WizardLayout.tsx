@@ -1,5 +1,5 @@
-import type { ReactNode } from 'react'
-import { Stepper } from './Stepper'
+import type { ReactNode, RefObject } from 'react'
+import { Stepper, type StepperItem } from './Stepper'
 import type { StepId } from '../state/machine'
 
 /**
@@ -13,6 +13,8 @@ export function WizardLayout({
   footerLeft,
   footerRight,
   stepSubtitles = {},
+  steps,
+  contentRef,
 }: {
   title: ReactNode
   intro?: ReactNode
@@ -20,12 +22,16 @@ export function WizardLayout({
   footerLeft?: ReactNode
   footerRight?: ReactNode
   stepSubtitles?: Partial<Record<StepId, string>>
+  /** 自定义步骤条（模型设置向导用）；不传时仍是首次安装的状态机步骤。 */
+  steps?: StepperItem[]
+  /** 需要自己控制滚动位置时传进来（模型向导换步后回到顶部）。 */
+  contentRef?: RefObject<HTMLDivElement | null>
 }) {
   return (
     <div className="flex min-h-0 flex-1">
-      <Stepper subtitles={stepSubtitles} />
+      <Stepper subtitles={stepSubtitles} steps={steps} />
       <section className="flex min-w-0 flex-1 flex-col bg-window px-wizard">
-        <div className="min-h-0 flex-1 overflow-y-auto pt-[34px]">
+        <div ref={contentRef} className="min-h-0 flex-1 overflow-y-auto pt-[34px]">
           <h1 className="text-4xl font-semibold leading-[1.25] text-ink">{title}</h1>
           {intro && <p className="mt-[16px] max-w-[700px] text-md leading-[1.55] text-body">{intro}</p>}
           {children}

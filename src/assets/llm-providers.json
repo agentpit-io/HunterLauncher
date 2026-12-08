@@ -1,10 +1,11 @@
 {
-  "updated_at": "2026-12-05",
-  "note": "服务商目录由启动器维护；模型名不要写死，交互式安装用 GET {base}/models 拉取。probe 是 2026-12-05 在开发服务器上用不带 key 的 GET {base}/models 实测到的 HTTP 状态：401=地址可达但需要认证，200=公开模型列表。没有实测过的延迟/命中率一律不写。",
+  "updated_at": "2026-12-08",
+  "note": "服务商目录由启动器维护；模型名不要写死，交互式安装用 GET {base}/models 拉取。probe 是 2026-12-08 在开发服务器（agent-dev-01）上用不带 key 的 GET {base}/models 实测到的 HTTP 状态：401=地址可达但需要认证，200=公开模型列表，403=被网关/WAF 拒绝，404=该兼容层不提供此接口。没有实测过的延迟/命中率一律不写。",
   "providers": [
     {
       "id": "hunter-builtin",
       "kind": "builtin",
+      "region": "builtin",
       "title": "官方内置额度",
       "vendor": "HunterCode 官方网关",
       "base_url": "https://hunter.agentpit.io/api/saas/llm/v1",
@@ -14,7 +15,11 @@
       "requires_hunter_key": true,
       "requires_api_key": false,
       "apply_url": "https://hunter.agentpit.io/dev/api-keys",
-      "probe": { "at": "2026-12-05", "path": "GET /models", "status": 401 },
+      "probe": {
+        "at": "2026-12-05",
+        "path": "GET /models",
+        "status": 401
+      },
       "notes": {
         "zh": [
           "需要一把 hunt_tools_ 开头的官方 key；这把 key 同时解锁数据、工具与内置模型额度。",
@@ -31,6 +36,7 @@
     {
       "id": "deepseek",
       "kind": "provider",
+      "region": "cn",
       "title": "DeepSeek",
       "vendor": "DeepSeek 直连",
       "base_url": "https://api.deepseek.com/v1",
@@ -40,7 +46,11 @@
       "requires_hunter_key": false,
       "requires_api_key": true,
       "apply_url": "https://platform.deepseek.com/api_keys",
-      "probe": { "at": "2026-12-05", "path": "GET /models", "status": 401 },
+      "probe": {
+        "at": "2026-12-05",
+        "path": "GET /models",
+        "status": 401
+      },
       "notes": {
         "zh": [
           "国内直连。上游实测要求打开 schema 清洗（LLM_SCHEMA_SANITIZE=1），否则部分工具参数会被判为非法。",
@@ -55,6 +65,7 @@
     {
       "id": "zhipu",
       "kind": "provider",
+      "region": "cn",
       "title": "智谱 GLM",
       "vendor": "智谱 AI",
       "base_url": "https://open.bigmodel.cn/api/paas/v4",
@@ -64,7 +75,11 @@
       "requires_hunter_key": false,
       "requires_api_key": true,
       "apply_url": "https://open.bigmodel.cn/usercenter/apikeys",
-      "probe": { "at": "2026-12-05", "path": "GET /models", "status": 401 },
+      "probe": {
+        "at": "2026-12-05",
+        "path": "GET /models",
+        "status": 401
+      },
       "notes": {
         "zh": [
           "OpenAI 兼容路径为 /api/paas/v4。",
@@ -79,6 +94,7 @@
     {
       "id": "kimi",
       "kind": "provider",
+      "region": "cn",
       "title": "月之暗面 Kimi",
       "vendor": "Moonshot AI",
       "base_url": "https://api.moonshot.cn/v1",
@@ -88,15 +104,24 @@
       "requires_hunter_key": false,
       "requires_api_key": true,
       "apply_url": "https://platform.moonshot.cn/console/api-keys",
-      "probe": { "at": "2026-12-05", "path": "GET /models", "status": 401 },
+      "probe": {
+        "at": "2026-12-05",
+        "path": "GET /models",
+        "status": 401
+      },
       "notes": {
-        "zh": ["OpenAI 兼容路径为 /v1。模型名以「读取模型列表」的结果为准。"],
-        "en": ["The OpenAI-compatible path is /v1. Use “Read model list” to get the exact model names."]
+        "zh": [
+          "OpenAI 兼容路径为 /v1。模型名以「读取模型列表」的结果为准。"
+        ],
+        "en": [
+          "The OpenAI-compatible path is /v1. Use “Read model list” to get the exact model names."
+        ]
       }
     },
     {
       "id": "bailian",
       "kind": "provider",
+      "region": "cn",
       "title": "阿里云百炼（通义）",
       "vendor": "阿里云 DashScope",
       "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
@@ -106,15 +131,24 @@
       "requires_hunter_key": false,
       "requires_api_key": true,
       "apply_url": "https://bailian.console.aliyun.com/",
-      "probe": { "at": "2026-12-05", "path": "GET /models", "status": 401 },
+      "probe": {
+        "at": "2026-12-05",
+        "path": "GET /models",
+        "status": 401
+      },
       "notes": {
-        "zh": ["使用 DashScope 的 OpenAI 兼容模式（compatible-mode/v1）。"],
-        "en": ["Uses DashScope's OpenAI-compatible mode (compatible-mode/v1)."]
+        "zh": [
+          "使用 DashScope 的 OpenAI 兼容模式（compatible-mode/v1）。"
+        ],
+        "en": [
+          "Uses DashScope's OpenAI-compatible mode (compatible-mode/v1)."
+        ]
       }
     },
     {
       "id": "volcano",
       "kind": "provider",
+      "region": "cn",
       "title": "火山方舟（豆包）",
       "vendor": "火山引擎 Ark",
       "base_url": "https://ark.cn-beijing.volces.com/api/v3",
@@ -124,7 +158,11 @@
       "requires_hunter_key": false,
       "requires_api_key": true,
       "apply_url": "https://console.volcengine.com/ark",
-      "probe": { "at": "2026-12-05", "path": "GET /models", "status": 401 },
+      "probe": {
+        "at": "2026-12-05",
+        "path": "GET /models",
+        "status": 401
+      },
       "notes": {
         "zh": [
           "OpenAI 兼容路径为 /api/v3。",
@@ -139,6 +177,7 @@
     {
       "id": "siliconflow",
       "kind": "provider",
+      "region": "cn",
       "title": "硅基流动",
       "vendor": "SiliconFlow",
       "base_url": "https://api.siliconflow.cn/v1",
@@ -148,15 +187,198 @@
       "requires_hunter_key": false,
       "requires_api_key": true,
       "apply_url": "https://cloud.siliconflow.cn/account/ak",
-      "probe": { "at": "2026-12-05", "path": "GET /models", "status": 401 },
+      "probe": {
+        "at": "2026-12-05",
+        "path": "GET /models",
+        "status": 401
+      },
       "notes": {
-        "zh": ["一个 key 可调用多家开源模型。"],
-        "en": ["One key covers many open-weight models."]
+        "zh": [
+          "一个 key 可调用多家开源模型。"
+        ],
+        "en": [
+          "One key covers many open-weight models."
+        ]
+      }
+    },
+    {
+      "id": "xfyun",
+      "kind": "provider",
+      "region": "cn",
+      "title": "讯飞星火",
+      "vendor": "科大讯飞",
+      "base_url": "https://spark-api-open.xf-yun.com/v1",
+      "model_hint": "",
+      "deep_model": "",
+      "sanitize": false,
+      "requires_hunter_key": false,
+      "requires_api_key": true,
+      "apply_url": "https://console.xfyun.cn/services/cbm",
+      "probe": {
+        "at": "2026-12-08",
+        "path": "GET /models",
+        "status": 401
+      },
+      "notes": {
+        "zh": [
+          "OpenAI 兼容路径为 /v1。",
+          "模型名以「读取模型列表」或讯飞控制台为准。"
+        ],
+        "en": [
+          "The OpenAI-compatible path is /v1.",
+          "Use “Read model list” or the iFlytek console for the exact model name."
+        ]
+      }
+    },
+    {
+      "id": "qianfan",
+      "kind": "provider",
+      "region": "cn",
+      "title": "百度千帆",
+      "vendor": "百度智能云",
+      "base_url": "https://qianfan.baidubce.com/v2",
+      "model_hint": "",
+      "deep_model": "",
+      "sanitize": false,
+      "requires_hunter_key": false,
+      "requires_api_key": true,
+      "apply_url": "https://console.bce.baidu.com/qianfan/ais/console/applicationConsole/application",
+      "probe": {
+        "at": "2026-12-08",
+        "path": "GET /models",
+        "status": 403
+      },
+      "notes": {
+        "zh": [
+          "实测返回 403：地址可达，但未带认证时被百度网关拒绝。填好 key 后以实际请求结果为准。",
+          "模型名以「读取模型列表」或千帆控制台为准。"
+        ],
+        "en": [
+          "Measured 403: the host is reachable, but Baidu’s gateway rejects unauthenticated requests. Results after entering a key are authoritative.",
+          "Use “Read model list” or the Qianfan console for the exact model name."
+        ]
+      }
+    },
+    {
+      "id": "hunyuan",
+      "kind": "provider",
+      "region": "cn",
+      "title": "腾讯混元",
+      "vendor": "腾讯云",
+      "base_url": "https://api.hunyuan.cloud.tencent.com/v1",
+      "model_hint": "",
+      "deep_model": "",
+      "sanitize": false,
+      "requires_hunter_key": false,
+      "requires_api_key": true,
+      "apply_url": "https://console.cloud.tencent.com/hunyuan/api-key",
+      "probe": {
+        "at": "2026-12-08",
+        "path": "GET /models",
+        "status": 401
+      },
+      "notes": {
+        "zh": [
+          "OpenAI 兼容路径为 /v1。",
+          "模型名以「读取模型列表」或腾讯云控制台为准。"
+        ],
+        "en": [
+          "The OpenAI-compatible path is /v1.",
+          "Use “Read model list” or the Tencent Cloud console for the exact model name."
+        ]
+      }
+    },
+    {
+      "id": "openai",
+      "kind": "provider",
+      "region": "global",
+      "title": "OpenAI",
+      "vendor": "OpenAI",
+      "base_url": "https://api.openai.com/v1",
+      "model_hint": "",
+      "deep_model": "",
+      "sanitize": false,
+      "requires_hunter_key": false,
+      "requires_api_key": true,
+      "apply_url": "https://platform.openai.com/api-keys",
+      "probe": {
+        "at": "2026-12-08",
+        "path": "GET /models",
+        "status": 401
+      },
+      "notes": {
+        "zh": [
+          "海外服务，容器需要能访问外网。",
+          "模型名以「读取模型列表」或 OpenAI 控制台为准。"
+        ],
+        "en": [
+          "Overseas service; containers must be able to reach the internet.",
+          "Use “Read model list” or the OpenAI console for the exact model name."
+        ]
+      }
+    },
+    {
+      "id": "anthropic",
+      "kind": "provider",
+      "region": "global",
+      "title": "Anthropic Claude",
+      "vendor": "Anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "model_hint": "",
+      "deep_model": "",
+      "sanitize": false,
+      "requires_hunter_key": false,
+      "requires_api_key": true,
+      "apply_url": "https://console.anthropic.com/settings/keys",
+      "probe": {
+        "at": "2026-12-08",
+        "path": "GET /models",
+        "status": 401
+      },
+      "notes": {
+        "zh": [
+          "这里走 Anthropic 的 OpenAI 兼容层（/v1）。",
+          "模型名以控制台为准；是否支持工具调用以实际检测结果为准。"
+        ],
+        "en": [
+          "This uses Anthropic’s OpenAI-compatible layer (/v1).",
+          "Use the console for model names; whether tool calling works is reported by the real check."
+        ]
+      }
+    },
+    {
+      "id": "gemini",
+      "kind": "provider",
+      "region": "global",
+      "title": "Google Gemini",
+      "vendor": "Google AI Studio",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "model_hint": "",
+      "deep_model": "",
+      "sanitize": true,
+      "requires_hunter_key": false,
+      "requires_api_key": true,
+      "apply_url": "https://aistudio.google.com/app/apikey",
+      "probe": {
+        "at": "2026-12-08",
+        "path": "GET /models",
+        "status": 404
+      },
+      "notes": {
+        "zh": [
+          "这个 OpenAI 兼容层实测不提供 GET /models（返回 404），模型名要手填，以 Google AI Studio 控制台为准。",
+          "Gemini 对 JSON Schema 较敏感，建议打开 schema 清洗。"
+        ],
+        "en": [
+          "Measured 404: this OpenAI-compatible layer does not expose GET /models, so enter the model name manually from Google AI Studio.",
+          "Gemini is sensitive to JSON Schema; enabling schema sanitizing is suggested."
+        ]
       }
     },
     {
       "id": "openrouter",
       "kind": "provider",
+      "region": "global",
       "title": "OpenRouter",
       "vendor": "OpenRouter",
       "base_url": "https://openrouter.ai/api/v1",
@@ -166,7 +388,11 @@
       "requires_hunter_key": false,
       "requires_api_key": true,
       "apply_url": "https://openrouter.ai/keys",
-      "probe": { "at": "2026-12-05", "path": "GET /models", "status": 200 },
+      "probe": {
+        "at": "2026-12-05",
+        "path": "GET /models",
+        "status": 200
+      },
       "notes": {
         "zh": [
           "海外服务，容器需要能访问外网。",
@@ -179,8 +405,67 @@
       }
     },
     {
+      "id": "groq",
+      "kind": "provider",
+      "region": "global",
+      "title": "Groq",
+      "vendor": "GroqCloud",
+      "base_url": "https://api.groq.com/openai/v1",
+      "model_hint": "",
+      "deep_model": "",
+      "sanitize": false,
+      "requires_hunter_key": false,
+      "requires_api_key": true,
+      "apply_url": "https://console.groq.com/keys",
+      "probe": {
+        "at": "2026-12-08",
+        "path": "GET /models",
+        "status": 401
+      },
+      "notes": {
+        "zh": [
+          "海外服务，容器需要能访问外网。",
+          "模型名以「读取模型列表」或 Groq 控制台为准。"
+        ],
+        "en": [
+          "Overseas service; containers must be able to reach the internet.",
+          "Use “Read model list” or the Groq console for the exact model name."
+        ]
+      }
+    },
+    {
+      "id": "mistral",
+      "kind": "provider",
+      "region": "global",
+      "title": "Mistral",
+      "vendor": "Mistral AI",
+      "base_url": "https://api.mistral.ai/v1",
+      "model_hint": "",
+      "deep_model": "",
+      "sanitize": false,
+      "requires_hunter_key": false,
+      "requires_api_key": true,
+      "apply_url": "https://console.mistral.ai/api-keys",
+      "probe": {
+        "at": "2026-12-08",
+        "path": "GET /models",
+        "status": 401
+      },
+      "notes": {
+        "zh": [
+          "海外服务，容器需要能访问外网。",
+          "模型名以「读取模型列表」或 Mistral 控制台为准。"
+        ],
+        "en": [
+          "Overseas service; containers must be able to reach the internet.",
+          "Use “Read model list” or the Mistral console for the exact model name."
+        ]
+      }
+    },
+    {
       "id": "aihubmix",
       "kind": "provider",
+      "region": "global",
       "title": "AIHubMix",
       "vendor": "AIHubMix 聚合网关",
       "base_url": "https://aihubmix.com/v1",
@@ -190,7 +475,11 @@
       "requires_hunter_key": false,
       "requires_api_key": true,
       "apply_url": "https://aihubmix.com",
-      "probe": { "at": "2026-12-05", "path": "GET /models", "status": 200 },
+      "probe": {
+        "at": "2026-12-05",
+        "path": "GET /models",
+        "status": 200
+      },
       "notes": {
         "zh": [
           "一把 key 可打通多家上游。",
@@ -207,6 +496,7 @@
     {
       "id": "ollama",
       "kind": "local",
+      "region": "local",
       "title": "本机 Ollama",
       "vendor": "Ollama · 不需要 key",
       "base_url": "http://host.docker.internal:11434/v1",
@@ -216,7 +506,11 @@
       "requires_hunter_key": false,
       "requires_api_key": false,
       "apply_url": "https://ollama.com",
-      "probe": { "at": "2026-12-05", "path": "GET /models", "status": 0 },
+      "probe": {
+        "at": "2026-12-05",
+        "path": "GET /models",
+        "status": 0
+      },
       "notes": {
         "zh": [
           "容器访问宿主机用 host.docker.internal（上游 compose 已给 api 服务加 host-gateway）。",
@@ -233,6 +527,7 @@
     {
       "id": "vllm",
       "kind": "local",
+      "region": "local",
       "title": "本机 vLLM / LM Studio",
       "vendor": "OpenAI 兼容的本地服务",
       "base_url": "http://host.docker.internal:8000/v1",
@@ -242,7 +537,11 @@
       "requires_hunter_key": false,
       "requires_api_key": false,
       "apply_url": "https://docs.vllm.ai",
-      "probe": { "at": "2026-12-05", "path": "GET /models", "status": 0 },
+      "probe": {
+        "at": "2026-12-05",
+        "path": "GET /models",
+        "status": 0
+      },
       "notes": {
         "zh": [
           "端口按你的本地服务实际监听地址改；容器访问宿主机统一用 host.docker.internal。",
@@ -257,6 +556,7 @@
     {
       "id": "aggregator",
       "kind": "aggregator",
+      "region": "gateway",
       "title": "聚合网关",
       "vendor": "OneAPI / NewAPI / LiteLLM",
       "base_url": "",
@@ -266,7 +566,11 @@
       "requires_hunter_key": false,
       "requires_api_key": true,
       "apply_url": "https://docs.litellm.ai",
-      "probe": { "at": "2026-12-05", "path": "GET /models", "status": 0 },
+      "probe": {
+        "at": "2026-12-05",
+        "path": "GET /models",
+        "status": 0
+      },
       "notes": {
         "zh": [
           "一个地址、一把 key 打通多家上游，适合「对话走便宜的、深度分析走更强的」。",
@@ -283,6 +587,7 @@
     {
       "id": "custom",
       "kind": "custom",
+      "region": "custom",
       "title": "自定义",
       "vendor": "任意 OpenAI 兼容地址",
       "base_url": "",
@@ -292,10 +597,20 @@
       "requires_hunter_key": false,
       "requires_api_key": true,
       "apply_url": "",
-      "probe": { "at": "2026-12-05", "path": "GET /models", "status": 0 },
+      "probe": {
+        "at": "2026-12-05",
+        "path": "GET /models",
+        "status": 0
+      },
       "notes": {
-        "zh": ["自己填地址、key 与模型名；下一步会真发请求检测连通、对话与工具调用。", "本机地址允许空 key 与 http://。"],
-        "en": ["Enter the base URL, key and model yourself; the next step sends real requests for connectivity, chat and tool calling.", "Local addresses allow an empty key and http://."]
+        "zh": [
+          "自己填地址、key 与模型名；下一步会真发请求检测连通、对话与工具调用。",
+          "本机地址允许空 key 与 http://。"
+        ],
+        "en": [
+          "Enter the base URL, key and model yourself; the next step sends real requests for connectivity, chat and tool calling.",
+          "Local addresses allow an empty key and http://."
+        ]
       }
     }
   ]

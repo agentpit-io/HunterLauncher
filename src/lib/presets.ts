@@ -18,6 +18,7 @@ import type { ProviderPreset } from './types'
 interface RawProvider {
   id: string
   kind: string
+  region: string
   title: string
   vendor: string
   base_url: string
@@ -34,6 +35,7 @@ interface RawProvider {
 export const PROVIDERS: ProviderPreset[] = (providersJson.providers as RawProvider[]).map((p) => ({
   id: p.id,
   kind: p.kind,
+  region: p.region,
   title: p.title,
   vendor: p.vendor,
   baseUrl: p.base_url,
@@ -51,19 +53,44 @@ export const PROVIDER_BY_ID: Record<string, ProviderPreset> = Object.fromEntries
   PROVIDERS.map((p) => [p.id, p]),
 )
 
-/** 方案 P0 要求的「常见服务商」八家（不含官方、本机与聚合网关）。 */
-export const PROVIDER_IDS = [
+/**
+ * 服务商分组（0.1.33）。
+ *
+ * 分组顺序与 `llm-providers.json` 里的 `region` 一一对应：国内在前、海外在后，
+ * 本机与聚合网关 / 自定义排在最后。首次安装页和独立的模型设置向导都从这里取，
+ * **不要在页面里各写一份数组** —— 两份顺序迟早会不一致。
+ */
+export const CN_PROVIDER_IDS = [
   'deepseek',
   'zhipu',
   'kimi',
   'bailian',
   'volcano',
   'siliconflow',
+  'xfyun',
+  'qianfan',
+  'hunyuan',
+] as const
+
+export const GLOBAL_PROVIDER_IDS = [
+  'openai',
+  'anthropic',
+  'gemini',
   'openrouter',
+  'groq',
+  'mistral',
   'aihubmix',
 ] as const
 
+/** 国内 + 海外（不含官方、本机与聚合网关）。 */
+export const PROVIDER_IDS = [...CN_PROVIDER_IDS, ...GLOBAL_PROVIDER_IDS] as const
+
 export const LOCAL_IDS = ['ollama', 'vllm'] as const
+
+/** 按 id 取一组预设卡；资源文件里缺了某一项时跳过，不让界面炸。 */
+export function presetsByIds(ids: readonly string[]): ProviderPreset[] {
+  return ids.map((id) => PROVIDER_BY_ID[id]).filter((p): p is ProviderPreset => !!p)
+}
 
 /** 上游模型级预设（内置额度 / DeepSeek / 经 AIHubMix 的几家 / 自定义）。 */
 export interface UpstreamPreset {

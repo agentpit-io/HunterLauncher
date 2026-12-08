@@ -316,6 +316,8 @@ export interface ProviderPreset {
   id: string
   /** builtin | provider | local | aggregator | custom */
   kind: string
+  /** builtin | cn | global | local | gateway | custom（向导按这个分组排序） */
+  region: string
   title: string
   vendor: string
   baseUrl: string

@@ -17,6 +17,7 @@ import { Dashboard } from './pages/Dashboard'
 import { TakeoverPanel } from './pages/TakeoverPanel'
 import { BackupPanel } from './pages/BackupPanel'
 import { Settings } from './pages/Settings'
+import { ModelSettings } from './pages/ModelSettings'
 import { Logs } from './pages/Logs'
 import { Feedback } from './pages/Feedback'
 import { Update } from './pages/Update'
@@ -212,9 +213,15 @@ function Page() {
   }
 }
 
-function Overlay({ which }: { which: 'settings' | 'logs' | 'feedback' | 'update' | 'backup' }) {
+function Overlay({
+  which,
+}: {
+  which: 'settings' | 'logs' | 'feedback' | 'update' | 'backup' | 'modelSettings'
+}) {
   const { state } = useStore()
   if (which === 'settings') return <Settings />
+  // 0.1.33：模型设置是一个独立整页，不再塞进统一设置页里。
+  if (which === 'modelSettings') return <ModelSettings />
   if (which === 'logs') return <Logs />
   if (which === 'update') return <Update />
   if (which === 'backup') return <BackupPanel />
