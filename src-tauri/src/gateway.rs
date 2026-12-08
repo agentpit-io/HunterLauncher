@@ -470,7 +470,9 @@ where
     S: FnMut(Duration),
 {
     let mut made = 0usize;
-    let mut last: Option<ProbeItem> = None;
+    // 只有在「已经失败、准备再试」之后才会 break，所以 break 时 last 一定被赋过值；
+    // 声明成未初始化而不是 `None`，免得 clippy 判「初始值从未被读」。
+    let mut last: ProbeItem;
     loop {
         let item = attempt(made);
         made += 1;
@@ -497,7 +499,7 @@ where
             }
             return item;
         }
-        last = Some(item);
+        last = item;
         if made > max_retries {
             break;
         }
@@ -514,7 +516,7 @@ where
         }
         sleep(delay);
     }
-    let mut item = last.expect("重试循环至少尝试过一次");
+    let mut item = last;
     let retries = made.saturating_sub(1);
     item.message = if retries > 0 {
         format!("已自动重试 {retries} 次仍未通过：{}", item.message)
