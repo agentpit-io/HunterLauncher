@@ -563,6 +563,22 @@ const zhCN = {
       `官方内置额度使用网关固定地址 ${base} 与模型 ${model}，不需要填写 key。`,
     keyReuseHint: '这个地址在 .env 里留着一把已保存的 key，不重填也可以直接检测与保存。',
     detectNeeded: '先做一次检测：三项通过后才能进入下一步。',
+    // 0.1.34：第 2 步改成底部顺序下一步，页面里不再并排放两个按钮。
+    step2Progress: { read: '① 读取列表', detect: '② 检测三项', confirm: '③ 确认保存' },
+    step2Rule:
+      '先读取模型列表，再检测三项；三项通过后才能保存。网络波动会自动重试，不用你反复点。',
+    step2Actions: {
+      read: '下一步：读取模型列表',
+      detect: '下一步：检测三项',
+      detecting: '正在检测三项…',
+      retest: '重新检测三项',
+      confirm: '下一步：确认并保存',
+    },
+    step2Manual: '没有模型列表？手动填写模型名',
+    step2Reread: '重新读取模型列表',
+    detectingHint: '网络波动会自动重试，这一步不用你操作。',
+    manualModelHint: '可以直接输入模型名，也可以读取列表后从里面选。',
+    finalFailure: '三次自动重试都没有通过，下面是最后一次的真实原因。',
     summaryTitle: '将要保存的内容',
     summaryProvider: '服务商',
     summaryBase: '地址',

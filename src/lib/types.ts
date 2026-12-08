@@ -266,6 +266,13 @@ export interface ProbeItem {
   skipped: boolean
   message: string
   elapsedMs: number
+  /**
+   * 这次失败值不值得重试（0.1.34）。
+   *
+   * 重试已经在 Rust 侧的 `check_own_key` / `list_models` 里做完，前端只收最终结果；
+   * 这个字段留给日志与排查用，界面可以忽略。
+   */
+  retryable: boolean
 }
 
 /** 自带 key 模式的真实检测结果（v0.1.26 起是三项）。 */

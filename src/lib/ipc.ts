@@ -203,7 +203,12 @@ export interface ModelChoice {
 
 /** 只检测、不保存（模型页的「检测三项」）。 */
 export async function testModel(choice: ModelChoice): Promise<OwnKeyCheck> {
-  if (DEMO) return demo.demoOwnKeyCheck
+  if (DEMO) {
+    // 截图专用失败态（0.1.34）：只认演示页开关，发布构建里这段不会存在。
+    return demoPage() === 'model-settings-fail'
+      ? demo.demoOwnKeyCheckFailed
+      : demo.demoOwnKeyCheck
+  }
   return call<OwnKeyCheck>('test_model', { choice })
 }
 

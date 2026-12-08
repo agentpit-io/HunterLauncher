@@ -74,7 +74,7 @@ export const DEMO_MARKER = 'HUNTER_DEMO_DATA_MARKER'
  * I8 之前它一直停在 `0.1.0`，于是每一轮的截图右上角都写着「启动器 v0.1.0」，
  * 看图的人分不清那是哪一版的界面（I8 截图时才发现）。
  */
-export const DEMO_LAUNCHER_VERSION = '0.1.33'
+export const DEMO_LAUNCHER_VERSION = '0.1.34'
 export const DEMO_HUNTER_TAG = '1.1.0'
 export const DEMO_LATEST_TAG = '1.2.0'
 export const DEMO_REGISTRY = 'ghcr.io/agentpit-io'
@@ -237,9 +237,48 @@ export const demoOwnKeyCheck: OwnKeyCheck = {
   message: '三项检测通过：连通、对话、工具调用。',
   schemaSanitize: true,
   models: ['deepseek-chat', 'deepseek-reasoner'],
-  connectivity: { ok: true, skipped: false, message: '演示服务商可达，读到 2 个模型。', elapsedMs: 180 },
-  chat: { ok: true, skipped: false, message: '收到回复：收到', elapsedMs: 620 },
-  tools: { ok: true, skipped: false, message: '模型正确调用了工具。', elapsedMs: 910 },
+  connectivity: {
+    ok: true,
+    skipped: false,
+    message: '演示服务商可达，读到 2 个模型。',
+    elapsedMs: 180,
+    retryable: false,
+  },
+  chat: { ok: true, skipped: false, message: '收到回复：收到', elapsedMs: 620, retryable: false },
+  tools: { ok: true, skipped: false, message: '模型正确调用了工具。', elapsedMs: 910, retryable: false },
+  local: false,
+  keyRequired: true,
+}
+
+/**
+ * 检测最终失败（0.1.34 截图用）。
+ *
+ * 只在 `VITE_DEMO=1` 的演示构建里通过 `HUNTER_DEMO_PAGE=model-settings-fail` 打开，
+ * 发布构建拿不到这段数据（vite.config.ts 有构建期断言）。文案与 Rust 侧
+ * 「已自动重试 3 次仍未通过：…」保持一致，截图看到的就是用户真实会看到的那一屏。
+ */
+export const demoOwnKeyCheckFailed: OwnKeyCheck = {
+  ok: false,
+  via: null,
+  message:
+    '已自动重试 3 次仍未通过：演示服务商返回 HTTP 503：upstream temporarily unavailable',
+  schemaSanitize: true,
+  models: ['deepseek-chat', 'deepseek-reasoner'],
+  connectivity: {
+    ok: true,
+    skipped: false,
+    message: '演示服务商可达，读到 2 个模型。',
+    elapsedMs: 180,
+    retryable: false,
+  },
+  chat: {
+    ok: false,
+    skipped: false,
+    message: '已自动重试 3 次仍未通过：演示服务商返回 HTTP 503：upstream temporarily unavailable',
+    elapsedMs: 36_420,
+    retryable: false,
+  },
+  tools: { ok: false, skipped: true, message: '对话失败，未检测', elapsedMs: 0, retryable: false },
   local: false,
   keyRequired: true,
 }

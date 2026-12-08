@@ -569,6 +569,22 @@ const en: Dict = {
     keyReuseHint:
       'A saved key for this address is still in .env, so you can check and save without re-entering it.',
     detectNeeded: 'Run a check first: all three items must pass before continuing.',
+    // 0.1.34: step 2 now has one bottom button that advances in order.
+    step2Progress: { read: '① Read model list', detect: '② Run three checks', confirm: '③ Confirm and save' },
+    step2Rule:
+      'Read the model list first, then run the three checks; saving is enabled only after all three pass. Network hiccups are retried automatically — you do not need to click repeatedly.',
+    step2Actions: {
+      read: 'Next: read model list',
+      detect: 'Next: run three checks',
+      detecting: 'Checking all three…',
+      retest: 'Run three checks again',
+      confirm: 'Next: confirm and save',
+    },
+    step2Manual: 'No model list? Enter the model name manually',
+    step2Reread: 'Read model list again',
+    detectingHint: 'Transient network errors are retried automatically; nothing to do here.',
+    manualModelHint: 'Type a model name directly, or read the list and pick one.',
+    finalFailure: 'All three automatic retries failed. The last real reason is shown below.',
     summaryTitle: 'What will be saved',
     summaryProvider: 'Provider',
     summaryBase: 'Address',

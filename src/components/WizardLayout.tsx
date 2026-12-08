@@ -12,6 +12,8 @@ export function WizardLayout({
   children,
   footerLeft,
   footerRight,
+  /** 0.1.34：底部按钮行上方的一行固定说明（模型设置第 2 步用）。 */
+  footerNote,
   stepSubtitles = {},
   steps,
   contentRef,
@@ -21,6 +23,7 @@ export function WizardLayout({
   children?: ReactNode
   footerLeft?: ReactNode
   footerRight?: ReactNode
+  footerNote?: ReactNode
   stepSubtitles?: Partial<Record<StepId, string>>
   /** 自定义步骤条（模型设置向导用）；不传时仍是首次安装的状态机步骤。 */
   steps?: StepperItem[]
@@ -37,10 +40,26 @@ export function WizardLayout({
           {children}
           <div className="h-6" />
         </div>
-        {(footerLeft || footerRight) && (
-          <footer className="flex shrink-0 items-center justify-between border-t border-line pb-[40px] pt-[26px]">
-            <div className="flex items-center gap-4">{footerLeft}</div>
-            <div className="flex items-center gap-3">{footerRight}</div>
+        {(footerLeft || footerRight || footerNote) && (
+          <footer
+            className={`shrink-0 border-t border-line pb-[40px] ${
+              footerNote ? 'pt-[14px]' : 'pt-[26px]'
+            }`}
+          >
+            {footerNote && (
+              <div
+                className="mb-[10px] text-xs leading-[1.5] text-muted"
+                data-testid="wizard-footer-note"
+              >
+                {footerNote}
+              </div>
+            )}
+            {/* 960×640 下第 2 步左侧两个按钮 + 右侧“手动填写/主按钮”可能放不下一行：
+                允许换行，宁可 footer 高一点，也不要横向截断。 */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-4">{footerLeft}</div>
+              <div className="flex flex-wrap items-center justify-end gap-3">{footerRight}</div>
+            </div>
           </footer>
         )}
       </section>

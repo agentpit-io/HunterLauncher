@@ -22,9 +22,13 @@ import {
   providersOf,
   selectionFromSettings,
   step1Ready,
+  step2Action,
+  step2ActionDisabled,
   step2Ready,
+  step2Stage,
   suggestedSanitize as suggestedSanitizeFor,
 } from '../lib/model-choice'
+import type { Step2State } from '../lib/model-choice'
 import type { OwnKeyCheck, ProviderPreset } from '../lib/types'
 import type { StepperItem } from '../components/Stepper'
 
@@ -57,6 +61,9 @@ export function ModelSettings() {
   const [agentsEdit, setAgentsEdit] = useState<Record<string, string> | null>(null)
   const [advanced, setAdvanced] = useState(false)
   const [models, setModels] = useState<string[]>([])
+  // 用户**自己**改过模型名（读到列表后从里面选也算）。预填的 modelHint 不算 ——
+  // 否则第 2 步一进来就跳过「读取模型列表」，底部顺序提示也就没意义了。
+  const [modelTouched, setModelTouched] = useState(false)
   const [listBusy, setListBusy] = useState(false)
   const [listMsg, setListMsg] = useState<string | null>(null)
   const [testBusy, setTestBusy] = useState(false)
@@ -69,6 +76,7 @@ export function ModelSettings() {
   const [keyStateAtSave, setKeyStateAtSave] = useState<ReturnType<typeof keyStatus> | null>(null)
   // 换一步就回到顶部：第 1 步可能已经滚到很下面，直接进第 2 步会看不到标题。
   const scrollRef = useRef<HTMLDivElement>(null)
+  const modelInputRef = useRef<HTMLInputElement>(null)
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: 0 })
   }, [step])
@@ -93,6 +101,22 @@ export function ModelSettings() {
   const step1Ok = step1Ready(selected, d?.hasHunterKey)
   const step2Ok = step2Ready({ selected, tested: !!test?.ok })
   const detectReady = canRunDetect({ baseUrl, model, apiKey, local, reuseKey })
+  // 第 2 步底部的唯一主按钮：读列表 → 检测 → 确认（失败则重新检测）。
+  const step2State: Step2State = {
+    builtin: isBuiltin,
+    listRead: models.length > 0,
+    // 点过「手动填写模型名」也算进入检测阶段：主按钮变成「下一步：检测三项」，
+    // 模型名没填完时它是禁用的 —— 比让用户猜「到底该点哪个按钮」清楚。
+    modelFilled: modelTouched,
+    testBusy,
+    testOk: !!test?.ok,
+    testFailed: !!test && !test.ok,
+    detectReady,
+    canRead: baseUrl.trim() !== '',
+  }
+  const step2Act = step2Action(step2State)
+  const step2Disabled = step2ActionDisabled(step2State)
+  const step2Current = step2Stage(step2State)
 
   const cnProviders = useMemo(() => providersOf('cn'), [])
   const globalProviders = useMemo(() => providersOf('global'), [])
@@ -145,6 +169,7 @@ export function ModelSettings() {
     setKeyStateAtSave(null)
     setModels([])
     setListMsg(null)
+    setModelTouched(false)
     setSanitizeTouched(false)
     // 回到上次那张卡时沿用按用途配置；换一家就清空（模型名多半不存在）。
     const same = d?.modelPresetId ? id === d.modelPresetId : id === prefilled
@@ -175,20 +200,29 @@ export function ModelSettings() {
   async function readModels() {
     setListBusy(true)
     setListMsg(null)
+    // 列表可能变、模型也可能被自动换掉：上一次的通过结果不再作数。
+    setTest(null)
+    setErr(null)
     try {
       const r = await ipc.listModels(baseUrl, apiKey)
       setModels(r.models)
       setListMsg(r.message)
       if (r.ok && r.models.length > 0 && !model.trim()) setModelEdit(r.models[0]!)
     } catch (e) {
+      setModels([])
       setListMsg(e instanceof Error ? e.message : String(e))
     } finally {
       setListBusy(false)
     }
   }
 
+  /**
+   * 检测三项。重试全在 Rust 侧完成，这里只发**一次**请求、等最终结果；
+   * 请求期间清掉旧结果，界面上只留一个稳定的「正在检测三项…」，不显示中间失败。
+   */
   async function detect() {
     setTestBusy(true)
+    setTest(null)
     setErr(null)
     try {
       setTest(await ipc.testModel(choice()))
@@ -197,6 +231,24 @@ export function ModelSettings() {
       setTest(null)
     } finally {
       setTestBusy(false)
+    }
+  }
+
+  /** 底部主按钮：按当前阶段决定做什么。 */
+  function runStep2Action() {
+    switch (step2Act) {
+      case 'read':
+        void readModels()
+        break
+      case 'detect':
+      case 'retest':
+        void detect()
+        break
+      case 'confirm':
+        setStep(3)
+        break
+      case 'detecting':
+        break
     }
   }
 
@@ -226,6 +278,7 @@ export function ModelSettings() {
       intro={t.modelSettings.intro}
       steps={steps}
       contentRef={scrollRef}
+      footerNote={step === 2 && !isBuiltin ? t.modelSettings.step2Rule : undefined}
       footerLeft={
         <>
           <Button variant="ghost" disabled={busy} onClick={closeModelSettings}>
@@ -265,15 +318,45 @@ export function ModelSettings() {
               {t.common.next}
             </Button>
           )}
+          {step === 2 && !isBuiltin && step2Act === 'read' && (
+            <Button
+              variant="secondary"
+              disabled={listBusy}
+              onClick={() => {
+                // 服务商没有 /models 时不要把人堵死：露出输入框并聚焦，让他直接填。
+                setModelTouched(true)
+                setListMsg(null)
+                requestAnimationFrame(() => modelInputRef.current?.focus())
+              }}
+              data-testid="model-settings-manual-model"
+            >
+              {t.modelSettings.step2Manual}
+            </Button>
+          )}
+          {step === 2 && !isBuiltin && (step2Act === 'detect' || step2Act === 'retest') && (
+            <Button
+              variant="secondary"
+              disabled={listBusy || !baseUrl.trim()}
+              leading={listBusy ? <Spinner size={14} /> : undefined}
+              onClick={() => void readModels()}
+              data-testid="model-settings-reread"
+            >
+              {listBusy ? t.model.reading : t.modelSettings.step2Reread}
+            </Button>
+          )}
           {step === 2 && (
             <Button
               variant="primary"
-              trailing={<ChevronRight />}
-              disabled={!step2Ok || testBusy}
-              onClick={() => setStep(3)}
+              trailing={step2Act === 'detecting' || listBusy ? undefined : <ChevronRight />}
+              leading={step2Act === 'detecting' || listBusy ? <Spinner size={14} /> : undefined}
+              disabled={step2Disabled || (step2Act === 'read' && listBusy)}
+              onClick={runStep2Action}
               data-testid="model-settings-next"
+              data-action={step2Act}
             >
-              {t.common.next}
+              {step2Act === 'read' && listBusy
+                ? t.model.reading
+                : t.modelSettings.step2Actions[step2Act]}
             </Button>
           )}
           {step === 3 && !result && (
@@ -400,7 +483,34 @@ export function ModelSettings() {
 
       {step === 2 && preset && (
         <div className="mt-[18px]" data-testid="model-settings-step2">
-          <div className="rounded-lg border border-line bg-card px-5 py-4">
+          {!isBuiltin && (
+            <div
+              className="flex flex-wrap items-center gap-2 text-xs leading-[1.5]"
+              data-testid="model-settings-step2-progress"
+            >
+              {[
+                { n: 1 as const, label: t.modelSettings.step2Progress.read },
+                { n: 2 as const, label: t.modelSettings.step2Progress.detect },
+                { n: 3 as const, label: t.modelSettings.step2Progress.confirm },
+              ].map((it, i) => (
+                <span key={it.n} className="flex items-center gap-2">
+                  {i > 0 && <span className="text-muted">→</span>}
+                  <span
+                    className={
+                      step2Current === it.n
+                        ? 'font-medium text-amber-text'
+                        : step2Current > it.n
+                          ? 'text-body'
+                          : 'text-muted'
+                    }
+                  >
+                    {it.label}
+                  </span>
+                </span>
+              ))}
+            </div>
+          )}
+          <div className={`${isBuiltin ? '' : 'mt-[12px]'} rounded-lg border border-line bg-card px-5 py-4`}>
             <div className="flex items-start justify-between gap-[16px]">
               <div className="min-w-0">
                 <div className="text-md font-medium text-ink">{preset.title}</div>
@@ -425,8 +535,12 @@ export function ModelSettings() {
                         setBaseEdit(v)
                         setKeyStateAtSave(null)
                         setTest(null)
+                        setErr(null)
+                        // 换了地址，上次读到的列表与「手动填过模型」都不再作数：
+                        // 底部回到「下一步：读取模型列表」，旧的三项通过也不能放行。
                         setModels([])
                         setListMsg(null)
+                        setModelTouched(false)
                       }}
                       mono
                       testId="model-settings-base"
@@ -437,37 +551,32 @@ export function ModelSettings() {
                       }
                     />
                   </Field>
-                  <Field label={t.model.ownModel} hint={models.length > 0 ? t.model.pickFromList : undefined}>
-                    {models.length > 0 ? (
-                      <select
-                        value={model}
-                        onChange={(e) => {
-                          setModelEdit(e.target.value)
-                          setKeyStateAtSave(null)
-                          setTest(null)
-                        }}
-                        data-testid="model-settings-select"
-                        className="h-[var(--hl-input-h)] w-full rounded-md border border-line bg-window px-3 text-md text-ink outline-none focus:border-amber/60"
-                      >
-                        <option value="">{t.model.pickPlaceholder}</option>
+                  <Field label={t.model.ownModel} hint={t.modelSettings.manualModelHint}>
+                    {/* 可输入 + 可下拉：列表读到了就挂 datalist，没读到也能直接填。 */}
+                    <input
+                      ref={modelInputRef}
+                      type="text"
+                      list={models.length > 0 ? 'model-settings-model-options' : undefined}
+                      spellCheck={false}
+                      value={model}
+                      placeholder={t.model.modelPlaceholder}
+                      onChange={(e) => {
+                        const v = e.target.value
+                        setModelEdit(v)
+                        setModelTouched(v.trim() !== '')
+                        setKeyStateAtSave(null)
+                        setTest(null)
+                        setErr(null)
+                      }}
+                      data-testid="model-settings-model"
+                      className="tnum h-[var(--hl-btn-h)] w-full rounded-md border border-line bg-card px-4 text-md text-ink outline-none transition-colors duration-150 placeholder:text-muted focus:border-amber/70"
+                    />
+                    {models.length > 0 && (
+                      <datalist id="model-settings-model-options">
                         {models.map((m) => (
-                          <option key={m} value={m}>
-                            {m}
-                          </option>
+                          <option key={m} value={m} />
                         ))}
-                      </select>
-                    ) : (
-                      <TextInput
-                        value={model}
-                        onChange={(v) => {
-                          setModelEdit(v)
-                          setKeyStateAtSave(null)
-                          setTest(null)
-                        }}
-                        mono
-                        testId="model-settings-model"
-                        placeholder={t.model.modelPlaceholder}
-                      />
+                      </datalist>
                     )}
                   </Field>
                   <Field label={t.model.ownKey} hint={local ? t.model.localNoKey : undefined}>
@@ -477,6 +586,7 @@ export function ModelSettings() {
                         setApiKey(v)
                         setKeyStateAtSave(null)
                         setTest(null)
+                        setErr(null)
                       }}
                       mono
                       password
@@ -484,34 +594,20 @@ export function ModelSettings() {
                       placeholder={local ? t.model.localKeyPlaceholder : 'sk-…'}
                     />
                   </Field>
-                  <div className="flex flex-col justify-end gap-[10px]">
-                    <div className="flex gap-[10px]">
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        disabled={listBusy || !baseUrl.trim()}
-                        leading={listBusy ? <Spinner size={14} /> : undefined}
-                        onClick={() => void readModels()}
-                        data-testid="model-settings-read-list"
-                      >
-                        {listBusy ? t.model.reading : t.model.readList}
-                      </Button>
-                      <Button
-                        size="sm"
-                        disabled={testBusy || !detectReady}
-                        leading={testBusy ? <Spinner size={14} /> : undefined}
-                        onClick={() => void detect()}
-                        data-testid="model-settings-detect"
-                      >
-                        {testBusy ? t.model.testing : t.model.test}
-                      </Button>
+                  {reuseKey && keyState === 'reused' && (
+                    <div className="flex flex-col justify-end pb-[2px] text-xs leading-[1.5] text-muted">
+                      {t.modelSettings.keyReuseHint}
                     </div>
-                    {listMsg && <div className="text-xs leading-[1.5] text-muted">{listMsg}</div>}
-                    {reuseKey && keyState === 'reused' && (
-                      <div className="text-xs leading-[1.5] text-muted">{t.modelSettings.keyReuseHint}</div>
-                    )}
-                  </div>
+                  )}
                 </div>
+                {listMsg && (
+                  <div
+                    className="mt-[10px] text-xs leading-[1.5] text-muted"
+                    data-testid="model-settings-list-msg"
+                  >
+                    {listMsg}
+                  </div>
+                )}
 
                 <div className="mt-[14px]">
                   <Checkbox
@@ -537,10 +633,26 @@ export function ModelSettings() {
                     {err}
                   </div>
                 )}
-                {test && <DetectResult t={t} test={test} />}
-                {!test && !testBusy && (
-                  <div className="mt-[12px] text-xs leading-[1.5] text-muted">{t.modelSettings.detectNeeded}</div>
+                {testBusy && (
+                  <div
+                    className="mt-[12px] flex items-center gap-2 text-sm leading-[1.5] text-body"
+                    data-testid="model-settings-detecting"
+                  >
+                    <Spinner size={14} />
+                    <span>{t.modelSettings.step2Actions.detecting}</span>
+                    <span className="text-xs text-muted">{t.modelSettings.detectingHint}</span>
+                  </div>
                 )}
+                {test && !test.ok && (
+                  <div
+                    className="mt-[12px] text-sm leading-[1.6] text-danger"
+                    data-testid="model-settings-fail-reason"
+                  >
+                    <div className="font-medium">{t.modelSettings.finalFailure}</div>
+                    <div className="selectable mt-[4px] break-all">{test.message}</div>
+                  </div>
+                )}
+                {test && <DetectResult t={t} test={test} />}
               </>
             )}
           </div>

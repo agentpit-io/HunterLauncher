@@ -138,6 +138,64 @@ export function buildModelChoice(input: ChoiceInput): ModelChoice {
   }
 }
 
+/**
+ * 第 2 步底部的**唯一主按钮**该做什么（0.1.34）。
+ *
+ * 以前表单里并排放着「读取模型列表」「检测三项」，底部又有一个「下一步」；
+ * 用户点完检测、看到三项通过后不知道该再点底部，检测没过时底部还是灰的。
+ * 现在按阶段只给一个动作：
+ *   read → detect → detecting →（通过）confirm /（三次重试后失败）retest。
+ */
+export type Step2Action = 'read' | 'detect' | 'detecting' | 'retest' | 'confirm'
+
+export interface Step2State {
+  builtin: boolean
+  /** 已经读到模型列表 */
+  listRead: boolean
+  /** 用户手动输过模型名（预填的不算 —— 否则永远走不到「读取模型列表」） */
+  modelFilled: boolean
+  testBusy: boolean
+  testOk: boolean
+  testFailed: boolean
+  /** 地址、模型、key 是否齐（与 `canRunDetect` 同一套判断） */
+  detectReady: boolean
+  /** 读取列表至少要有 BASE_URL */
+  canRead: boolean
+}
+
+export function step2Action(s: Step2State): Step2Action {
+  // 官方内置额度不走读取 / 检测，直接确认。
+  if (s.builtin) return 'confirm'
+  if (s.testBusy) return 'detecting'
+  if (s.testOk) return 'confirm'
+  // 失败只在三次重试都结束后才会出现在 state 里；此时让用户重新检测。
+  if (s.testFailed) return 'retest'
+  if (s.listRead || s.modelFilled) return 'detect'
+  return 'read'
+}
+
+/** 主按钮禁不禁用。检测中永远禁用，避免重复发请求。 */
+export function step2ActionDisabled(s: Step2State): boolean {
+  switch (step2Action(s)) {
+    case 'read':
+      return !s.canRead
+    case 'detect':
+    case 'retest':
+      return !s.detectReady
+    case 'detecting':
+      return true
+    default:
+      return false
+  }
+}
+
+/** 顶部轻量进度的当前阶段：① 读取列表 → ② 检测三项 → ③ 确认保存。 */
+export function step2Stage(s: Step2State): 1 | 2 | 3 {
+  if (s.builtin || s.testOk) return 3
+  if (s.listRead || s.modelFilled || s.testBusy || s.testFailed) return 2
+  return 1
+}
+
 /** 检测按钮能不能点：地址与模型名要有，key 按本机 / 沿用上次处理。 */
 export function canRunDetect(input: {
   baseUrl: string

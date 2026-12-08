@@ -12,7 +12,10 @@ import {
   providersOf,
   selectionFromSettings,
   step1Ready,
+  step2Action,
+  step2ActionDisabled,
   step2Ready,
+  step2Stage,
   suggestedSanitize,
 } from './model-choice'
 import { PROVIDER_BY_ID, PROVIDERS } from './presets'
@@ -200,5 +203,75 @@ describe('0.1.33 · 地址与 schema 建议', () => {
     expect(canReuseKey(d, 'https://api.deepseek.com/v1')).toBe(true)
     expect(canReuseKey(d, 'https://api.moonshot.cn/v1')).toBe(false)
     expect(canReuseKey(settings({ modelEnvLocked: false }), 'https://api.deepseek.com/v1')).toBe(false)
+  })
+})
+
+describe('0.1.34 · 第 2 步底部顺序下一步', () => {
+  const base = {
+    builtin: false,
+    listRead: false,
+    modelFilled: false,
+    testBusy: false,
+    testOk: false,
+    testFailed: false,
+    detectReady: true,
+    canRead: true,
+  }
+
+  it('刚进入：下一步是读取模型列表；只有地址为空时禁用', () => {
+    expect(step2Action(base)).toBe('read')
+    expect(step2ActionDisabled(base)).toBe(false)
+    expect(step2ActionDisabled({ ...base, canRead: false })).toBe(true)
+    expect(step2Stage(base)).toBe(1)
+  })
+
+  it('读到列表后：下一步是检测三项', () => {
+    const s = { ...base, listRead: true }
+    expect(step2Action(s)).toBe('detect')
+    expect(step2ActionDisabled(s)).toBe(false)
+    expect(step2Stage(s)).toBe(2)
+    // 地址 / 模型 / key 不齐时检测按钮禁用
+    expect(step2ActionDisabled({ ...s, detectReady: false })).toBe(true)
+  })
+
+  it('手动填写模型名也能直接进入检测，不必先读列表', () => {
+    const s = { ...base, modelFilled: true }
+    expect(step2Action(s)).toBe('detect')
+    expect(step2Stage(s)).toBe(2)
+  })
+
+  it('检测中只有一个禁用的「正在检测」动作，不会重复发请求', () => {
+    const s = { ...base, listRead: true, testBusy: true }
+    expect(step2Action(s)).toBe('detecting')
+    expect(step2ActionDisabled(s)).toBe(true)
+    expect(step2Stage(s)).toBe(2)
+  })
+
+  it('三项通过后：下一步是确认并保存', () => {
+    const s = { ...base, listRead: true, testOk: true }
+    expect(step2Action(s)).toBe('confirm')
+    expect(step2ActionDisabled(s)).toBe(false)
+    expect(step2Stage(s)).toBe(3)
+  })
+
+  it('三次重试后最终失败：主按钮变成重新检测', () => {
+    const s = { ...base, listRead: true, testFailed: true }
+    expect(step2Action(s)).toBe('retest')
+    expect(step2ActionDisabled(s)).toBe(false)
+    expect(step2Stage(s)).toBe(2)
+    expect(step2ActionDisabled({ ...s, detectReady: false })).toBe(true)
+  })
+
+  it('官方内置额度不读列表、不检测，直接确认保存', () => {
+    const s = { ...base, builtin: true }
+    expect(step2Action(s)).toBe('confirm')
+    expect(step2ActionDisabled(s)).toBe(false)
+    expect(step2Stage(s)).toBe(3)
+  })
+
+  it('step2Ready 仍然只认「检测通过」或内置额度', () => {
+    expect(step2Ready({ selected: 'deepseek', tested: false })).toBe(false)
+    expect(step2Ready({ selected: 'deepseek', tested: true })).toBe(true)
+    expect(step2Ready({ selected: BUILTIN_ID, tested: false })).toBe(true)
   })
 })

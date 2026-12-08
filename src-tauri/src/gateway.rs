@@ -14,7 +14,7 @@
 //! 所以这里只做两件事：本地判格式（不发请求），以及把 401 统一归成「网关不认」。
 //! **不假装能区分「已吊销」** —— 那会是编造的诊断结论（红线 1）。
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -373,6 +373,12 @@ pub struct ProbeItem {
     pub skipped: bool,
     pub message: String,
     pub elapsed_ms: u64,
+    /// 这次失败**值不值得再试一次**（0.1.34）。
+    ///
+    /// 只给日志和重试逻辑看：HTTP 400/401/403/404、地址格式错这类是**答案**，
+    /// 再试十次也一样；超时、连接重置、429/5xx、200 但正文为空才是「这次运气不好」。
+    /// 前端可以忽略这个字段。
+    pub retryable: bool,
 }
 
 impl ProbeItem {
@@ -382,8 +388,190 @@ impl ProbeItem {
             skipped: true,
             message: why.to_string(),
             elapsed_ms: 0,
+            retryable: false,
         }
     }
+
+    fn passed(message: String, elapsed_ms: u64) -> Self {
+        Self {
+            ok: true,
+            skipped: false,
+            message,
+            elapsed_ms,
+            retryable: false,
+        }
+    }
+
+    fn failed(message: String, elapsed_ms: u64, retryable: bool) -> Self {
+        Self {
+            ok: false,
+            skipped: false,
+            message,
+            elapsed_ms,
+            retryable,
+        }
+    }
+}
+
+// ── 检测重试（0.1.34） ──────────────────────────────────────────────────
+//
+// 用户 Mac 上实测：14:30:45 三项里对话失败，14:30:51 同一套地址与 key 三项全过。
+// 两次都不是配置问题 —— 一次是推理模型把 16 个 token 全花在 reasoning 上、
+// HTTP 200 但正文为空；另一次是上游偶发 429/5xx。这类失败重试一次大概率就过，
+// 不该丢给用户再点一遍。
+//
+// **按单项重试**，不要把整个 `check_own_key` 包一层：那会把已经通过的连通、对话
+// 重新发一遍，等待时间也会失控。
+
+/// 首次失败后再试几次（最多 4 次尝试）。
+const PROBE_MAX_RETRIES: usize = 3;
+/// 读模型列表是「可选步骤」，少试一次，别让用户卡在这一步。
+const LIST_MAX_RETRIES: usize = 2;
+/// 每次重试前的等待。递增，给上游一点恢复时间。
+const RETRY_DELAYS_MS: [u64; PROBE_MAX_RETRIES] = [800, 1500, 2500];
+/// 整个检测（三项合计）的总时长上限。到点就用最后一次结果返回。
+const PROBE_TOTAL_BUDGET: Duration = Duration::from_secs(60);
+/// 单次 HTTP 请求上限。调用方传 30s 也压到 12s —— 一次探测等 30 秒没有意义。
+const PROBE_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// 这些状态码是「这次不行、下次可能行」：限流与上游临时故障。
+/// 400/401/403/404 不在此列 —— 那是配置或权限的答案，重试只会浪费用户时间。
+fn retryable_status(status: u16) -> bool {
+    matches!(status, 408 | 425 | 429 | 500 | 502 | 503 | 504)
+}
+
+fn probe_timeout(timeout: Duration) -> Duration {
+    timeout.min(PROBE_REQUEST_TIMEOUT)
+}
+
+/// 这一次请求还能用多久。到点就只给 1ms，让请求立刻结束（总时长上限优先）。
+fn remaining_timeout(timeout: Duration, deadline: Instant) -> Duration {
+    let now = Instant::now();
+    if now >= deadline {
+        return Duration::from_millis(1);
+    }
+    timeout.min(deadline - now).max(Duration::from_millis(1))
+}
+
+/// 对**单个探测**做有限次重试。`attempt(i)` 里 i 从 0 开始。
+///
+/// 返回最后一项；如果重试过仍失败，message 会带上「已自动重试 N 次仍未通过：」，
+/// 用户看到的最终原因因此是最后一次的真实原因，不是第一次的。
+/// `sleep` 单独传进来是为了单测能在不真等 4.8 秒的情况下验证次数与上限。
+fn retry_probe_with<F, S>(
+    label: &str,
+    max_retries: usize,
+    deadline: Instant,
+    mut attempt: F,
+    mut sleep: S,
+) -> ProbeItem
+where
+    F: FnMut(usize) -> ProbeItem,
+    S: FnMut(Duration),
+{
+    let mut made = 0usize;
+    let mut last: Option<ProbeItem> = None;
+    loop {
+        let item = attempt(made);
+        made += 1;
+        crate::linfo!(
+            "模型检测 · {} 第 {}/{} 次：ok={} skipped={} retryable={} 耗时 {}ms · {}",
+            label,
+            made,
+            max_retries + 1,
+            item.ok,
+            item.skipped,
+            item.retryable,
+            item.elapsed_ms,
+            item.message
+        );
+        if item.ok || !item.retryable {
+            if item.ok {
+                crate::linfo!("模型检测 · {} 通过（尝试 {} 次）", label, made);
+            } else {
+                crate::linfo!(
+                    "模型检测 · {} 最终失败（不可重试，尝试 {} 次）",
+                    label,
+                    made
+                );
+            }
+            return item;
+        }
+        last = Some(item);
+        if made > max_retries {
+            break;
+        }
+        let delay = Duration::from_millis(
+            RETRY_DELAYS_MS
+                .get(made - 1)
+                .copied()
+                .unwrap_or(*RETRY_DELAYS_MS.last().unwrap()),
+        );
+        // 再等一轮就会越过总时长上限：不再发请求，直接把最后一次原因返回。
+        if Instant::now() + delay >= deadline {
+            crate::linfo!("模型检测 · {} 已到总时长上限，停止重试", label);
+            break;
+        }
+        sleep(delay);
+    }
+    let mut item = last.expect("重试循环至少尝试过一次");
+    let retries = made.saturating_sub(1);
+    item.message = if retries > 0 {
+        format!("已自动重试 {retries} 次仍未通过：{}", item.message)
+    } else {
+        format!("未重试（已达到总时长上限）：{}", item.message)
+    };
+    item.retryable = false;
+    crate::linfo!(
+        "模型检测 · {} 最终失败（尝试 {} 次）· {}",
+        label,
+        made,
+        item.message
+    );
+    item
+}
+
+fn retry_probe<F>(label: &str, max_retries: usize, deadline: Instant, attempt: F) -> ProbeItem
+where
+    F: FnMut(usize) -> ProbeItem,
+{
+    retry_probe_with(label, max_retries, deadline, attempt, std::thread::sleep)
+}
+
+/// 对话响应里到底有没有「回复」。拆成纯函数是为了能单测：
+/// 推理模型的 reasoning 可能非空而 content 为空，那仍然说明对话可达。
+#[derive(Debug, PartialEq, Eq)]
+enum ChatBody {
+    Content(String),
+    Reasoning(String),
+    Empty,
+}
+
+fn parse_chat_body(v: &serde_json::Value) -> ChatBody {
+    let Some(message) = v
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+    else {
+        return ChatBody::Empty;
+    };
+    let content = message
+        .get("content")
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .trim();
+    if !content.is_empty() {
+        return ChatBody::Content(content.to_string());
+    }
+    let reasoning = message
+        .get("reasoning_content")
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .trim();
+    if !reasoning.is_empty() {
+        return ChatBody::Reasoning(reasoning.to_string());
+    }
+    ChatBody::Empty
 }
 
 impl OwnKeyCheck {
@@ -510,69 +698,82 @@ pub fn list_models(base_url: &str, api_key: &str, timeout: Duration) -> ModelLis
     }
     crate::redact::register_secret(api_key);
     let auth = format!("Bearer {}", api_key.trim());
-    match crate::http::get(
-        &format!("{base}/models"),
-        &[("Authorization", &auth)],
-        timeout,
-    ) {
-        Ok(r) if r.ok() => {
-            let models = r.json().map(|v| model_list_of(&v)).unwrap_or_default();
-            let message = if models.is_empty() {
-                format!(
-                    "{} 返回了 200，但响应里没有模型列表。请手填模型名。",
-                    crate::http::host_of(base)
-                )
-            } else {
-                format!(
-                    "从 {} 读到 {} 个模型。",
-                    crate::http::host_of(base),
-                    models.len()
-                )
-            };
-            ModelListResult {
-                ok: !models.is_empty(),
-                message,
-                models,
+    let host = crate::http::host_of(base);
+    let deadline = Instant::now() + PROBE_TOTAL_BUDGET;
+    let req_timeout = probe_timeout(timeout);
+    let mut models: Vec<String> = Vec::new();
+    let item = retry_probe("读取模型列表", LIST_MAX_RETRIES, deadline, |_| {
+        let t0 = Instant::now();
+        let to = remaining_timeout(req_timeout, deadline);
+        match crate::http::get(&format!("{base}/models"), &[("Authorization", &auth)], to) {
+            Ok(r) if r.ok() => {
+                models = r.json().map(|v| model_list_of(&v)).unwrap_or_default();
+                let ms = t0.elapsed().as_millis() as u64;
+                if models.is_empty() {
+                    ProbeItem::failed(
+                        format!("{host} 返回了 200，但响应里没有模型列表。请手动填写模型名。"),
+                        ms,
+                        false,
+                    )
+                } else {
+                    ProbeItem::passed(format!("从 {host} 读到 {} 个模型。", models.len()), ms)
+                }
             }
+            Ok(r) if r.status == 401 || r.status == 403 => ProbeItem::failed(
+                format!(
+                    "{host} 拒绝了这把 key（HTTP {}）：{}",
+                    r.status,
+                    first_line(&r.body)
+                ),
+                t0.elapsed().as_millis() as u64,
+                false,
+            ),
+            Ok(r) if r.status == 404 => ProbeItem::failed(
+                "这个服务没有提供 /models 接口，请手动填写模型名，然后检测三项。".into(),
+                t0.elapsed().as_millis() as u64,
+                false,
+            ),
+            Ok(r) if retryable_status(r.status) => ProbeItem::failed(
+                format!("{host} 返回 HTTP {}：{}", r.status, first_line(&r.body)),
+                t0.elapsed().as_millis() as u64,
+                true,
+            ),
+            Ok(r) => ProbeItem::failed(
+                format!("{host} 返回 HTTP {}：{}", r.status, first_line(&r.body)),
+                t0.elapsed().as_millis() as u64,
+                false,
+            ),
+            Err(e) => ProbeItem::failed(
+                format!("连不上 {host}：{}", e.msg),
+                t0.elapsed().as_millis() as u64,
+                true,
+            ),
         }
-        Ok(r) if r.status == 401 || r.status == 403 => ModelListResult {
-            ok: false,
-            message: format!(
-                "{} 拒绝了这把 key（HTTP {}）：{}",
-                crate::http::host_of(base),
-                r.status,
-                first_line(&r.body)
-            ),
-            models: Vec::new(),
-        },
-        Ok(r) if r.status == 404 => ModelListResult {
-            ok: false,
-            message: "这个服务商没有提供 /models 接口，请手填模型名。".into(),
-            models: Vec::new(),
-        },
-        Ok(r) => ModelListResult {
-            ok: false,
-            message: format!(
-                "{} 返回 HTTP {}：{}",
-                crate::http::host_of(base),
-                r.status,
-                first_line(&r.body)
-            ),
-            models: Vec::new(),
-        },
-        Err(e) => ModelListResult {
-            ok: false,
-            message: format!("连不上 {}：{}", crate::http::host_of(base), e.msg),
-            models: Vec::new(),
-        },
+    });
+    let ok = item.ok && !models.is_empty();
+    crate::linfo!(
+        "读取模型列表最终结果：ok={} 共 {} 个 · {}",
+        ok,
+        models.len(),
+        item.message
+    );
+    ModelListResult {
+        ok,
+        message: item.message,
+        models: if ok { models } else { Vec::new() },
     }
 }
 
 /// 自带 key 模式的**三项真实检测**（v0.1.26，与上游网页向导同一口径）：
 ///
 /// 1. 连通：`GET {base}/models` —— 拿到任何 HTTP 应答就算地址可达；
-/// 2. 对话：`POST {base}/chat/completions`，`max_tokens=16`，读到非空正文；
+/// 2. 对话：`POST {base}/chat/completions`，读到非空正文或非空 reasoning；
 /// 3. 工具调用：带一个最简工具定义，检查响应里有没有 `tool_calls`。
+///
+/// 0.1.34 起**每项单独重试**（最多 3 次，0.8s / 1.5s / 2.5s，总时长 60 秒封顶）。
+/// 用户 Mac 上同一套配置 6 秒内一次失败一次成功，根因是推理模型把 token 预算
+/// 花在 reasoning 上、以及上游偶发 429/5xx —— 这些都是可重试的，不该让用户再点。
+/// 重试全在 Rust 侧完成，前端只收到最终结果，所以界面上看不到中间失败。
 ///
 /// 前一项失败就停（连不上还发对话请求只会白等三次超时），后面的项标成
 /// `skipped` 并在界面上写「前一项失败，未检测」——不做假勾。
@@ -580,6 +781,24 @@ pub fn list_models(base_url: &str, api_key: &str, timeout: Duration) -> ModelLis
 /// 本机模型（Ollama / vLLM）允许空 key，只做前两项；工具项标 `skipped`，
 /// 卡片上写明「本机模型未做工具调用检测」。
 pub fn check_own_key(base_url: &str, model: &str, api_key: &str, timeout: Duration) -> OwnKeyCheck {
+    let r = check_own_key_inner(base_url, model, api_key, timeout);
+    crate::linfo!(
+        "模型检测最终结果：ok={} 连通={} 对话={} 工具={} · {}",
+        r.ok,
+        r.connectivity.ok,
+        r.chat.ok,
+        r.tools.ok,
+        r.message
+    );
+    r
+}
+
+fn check_own_key_inner(
+    base_url: &str,
+    model: &str,
+    api_key: &str,
+    timeout: Duration,
+) -> OwnKeyCheck {
     let base = base_url.trim().trim_end_matches('/');
     let model = model.trim();
     let local = is_local_base(base);
@@ -607,47 +826,58 @@ pub fn check_own_key(base_url: &str, model: &str, api_key: &str, timeout: Durati
     }
     let auth = format!("Bearer {}", api_key.trim());
     let host = crate::http::host_of(base);
+    let deadline = Instant::now() + PROBE_TOTAL_BUDGET;
+    let req_timeout = probe_timeout(timeout);
 
-    // ① 连通
-    let t0 = std::time::Instant::now();
+    // ① 连通。任何 4xx 都说明地址可达（401/403/404 是答案，不重试）；
+    // 只有传输错误与 5xx/429 值得再来一次。
     let mut models: Vec<String> = Vec::new();
-    let connectivity = match crate::http::get(
-        &format!("{base}/models"),
-        &[("Authorization", &auth)],
-        timeout,
-    ) {
-        Ok(r) => {
-            let ms = t0.elapsed().as_millis() as u64;
-            if r.ok() {
-                models = r.json().map(|v| model_list_of(&v)).unwrap_or_default();
-            }
-            let msg = if r.ok() {
-                if models.is_empty() {
-                    format!("{host} 可达，但 /models 没有返回模型列表。")
+    let connectivity = retry_probe("连通", PROBE_MAX_RETRIES, deadline, |_| {
+        let t0 = Instant::now();
+        let to = remaining_timeout(req_timeout, deadline);
+        models.clear();
+        match crate::http::get(&format!("{base}/models"), &[("Authorization", &auth)], to) {
+            Ok(r) => {
+                let ms = t0.elapsed().as_millis() as u64;
+                if r.ok() {
+                    models = r.json().map(|v| model_list_of(&v)).unwrap_or_default();
+                    let msg = if models.is_empty() {
+                        format!("{host} 可达，但 /models 没有返回模型列表。")
+                    } else {
+                        format!("{host} 可达，读到 {} 个模型。", models.len())
+                    };
+                    ProbeItem::passed(msg, ms)
+                } else if r.status == 401 || r.status == 403 {
+                    ProbeItem::passed(
+                        format!("{host} 可达，但这把 key 没有被接受（HTTP {}）。", r.status),
+                        ms,
+                    )
+                } else if r.status == 404 {
+                    ProbeItem::passed(format!("{host} 可达（该服务没有提供 /models 接口）。"), ms)
+                } else if retryable_status(r.status) {
+                    ProbeItem::failed(
+                        format!(
+                            "{host} 可达，但 /models 返回 HTTP {}：{}",
+                            r.status,
+                            first_line(&r.body)
+                        ),
+                        ms,
+                        true,
+                    )
                 } else {
-                    format!("{host} 可达，读到 {} 个模型。", models.len())
+                    ProbeItem::passed(
+                        format!("{host} 可达，但 /models 返回 HTTP {}。", r.status),
+                        ms,
+                    )
                 }
-            } else if r.status == 401 || r.status == 403 {
-                format!("{host} 可达，但这把 key 没有被接受（HTTP {}）。", r.status)
-            } else if r.status == 404 {
-                format!("{host} 可达（该服务没有提供 /models 接口）。")
-            } else {
-                format!("{host} 可达，但 /models 返回 HTTP {}。", r.status)
-            };
-            ProbeItem {
-                ok: true,
-                skipped: false,
-                message: msg,
-                elapsed_ms: ms,
             }
+            Err(e) => ProbeItem::failed(
+                format!("连不上 {host}：{}", e.msg),
+                t0.elapsed().as_millis() as u64,
+                true,
+            ),
         }
-        Err(e) => ProbeItem {
-            ok: false,
-            skipped: false,
-            message: format!("连不上 {host}：{}", e.msg),
-            elapsed_ms: t0.elapsed().as_millis() as u64,
-        },
-    };
+    });
 
     if !connectivity.ok {
         let msg = connectivity.message.clone();
@@ -665,60 +895,60 @@ pub fn check_own_key(base_url: &str, model: &str, api_key: &str, timeout: Durati
         };
     }
 
-    // ② 对话
-    let t1 = std::time::Instant::now();
-    let chat_body = serde_json::json!({
-        "model": model,
-        "messages": [{"role": "user", "content": "只回复两个字：收到"}],
-        "max_tokens": 16,
-    });
-    let chat = match crate::http::post_json(
-        &format!("{base}/chat/completions"),
-        &[("Authorization", &auth)],
-        &chat_body,
-        timeout,
-    ) {
-        Ok(r) if r.ok() => {
-            let text = r
-                .json()
-                .and_then(|v| {
-                    v.get("choices")
-                        .and_then(|c| c.get(0))
-                        .and_then(|c| c.get("message"))
-                        .and_then(|m| m.get("content"))
-                        .and_then(|c| c.as_str())
-                        .map(|s| s.trim().to_string())
-                })
-                .unwrap_or_default();
-            if text.is_empty() {
-                ProbeItem {
-                    ok: false,
-                    skipped: false,
-                    message: "上游回了 200，但正文是空的。常见原因是内容被放进了 reasoning 字段，或者 max_tokens 被推理过程吃光了。".into(),
-                    elapsed_ms: t1.elapsed().as_millis() as u64,
-                }
-            } else {
-                ProbeItem {
-                    ok: true,
-                    skipped: false,
-                    message: format!("收到回复：{}", truncate(&text, 60)),
-                    elapsed_ms: t1.elapsed().as_millis() as u64,
+    // ② 对话。max_tokens 从 16 提到 64 —— 推理模型会先花 token 想，再回答；
+    // 重试时再抬到 128，但不无限加。正文为空但 reasoning 非空也算对话可达。
+    let chat = retry_probe("对话", PROBE_MAX_RETRIES, deadline, |attempt| {
+        let max_tokens = if attempt >= 2 { 128 } else { 64 };
+        let t1 = Instant::now();
+        let to = remaining_timeout(req_timeout, deadline);
+        let chat_body = serde_json::json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "只回复两个字：收到"}],
+            "max_tokens": max_tokens,
+        });
+        match crate::http::post_json(
+            &format!("{base}/chat/completions"),
+            &[("Authorization", &auth)],
+            &chat_body,
+            to,
+        ) {
+            Ok(r) if r.ok() => {
+                let ms = t1.elapsed().as_millis() as u64;
+                match parse_chat_body(&r.json().unwrap_or(serde_json::Value::Null)) {
+                    ChatBody::Content(text) => ProbeItem::passed(
+                        format!("收到回复：{}", truncate(&text, 60)),
+                        ms,
+                    ),
+                    ChatBody::Reasoning(_) => ProbeItem::passed(
+                        "模型返回了推理内容（未返回正文），对话可达".into(),
+                        ms,
+                    ),
+                    ChatBody::Empty => ProbeItem::failed(
+                        format!(
+                            "上游回了 200，但正文为空（max_tokens={max_tokens}，可能被推理过程吃光）。"
+                        ),
+                        ms,
+                        true,
+                    ),
                 }
             }
+            Ok(r) if retryable_status(r.status) => ProbeItem::failed(
+                format!("{} 返回 HTTP {}：{}", host, r.status, first_line(&r.body)),
+                t1.elapsed().as_millis() as u64,
+                true,
+            ),
+            Ok(r) => ProbeItem::failed(
+                format!("{} 返回 HTTP {}：{}", host, r.status, first_line(&r.body)),
+                t1.elapsed().as_millis() as u64,
+                false,
+            ),
+            Err(e) => ProbeItem::failed(
+                format!("对话请求失败：{}", e.msg),
+                t1.elapsed().as_millis() as u64,
+                true,
+            ),
         }
-        Ok(r) => ProbeItem {
-            ok: false,
-            skipped: false,
-            message: format!("{} 返回 HTTP {}：{}", host, r.status, first_line(&r.body)),
-            elapsed_ms: t1.elapsed().as_millis() as u64,
-        },
-        Err(e) => ProbeItem {
-            ok: false,
-            skipped: false,
-            message: format!("对话请求失败：{}", e.msg),
-            elapsed_ms: t1.elapsed().as_millis() as u64,
-        },
-    };
+    });
 
     if !chat.ok {
         let msg = chat.message.clone();
@@ -739,7 +969,6 @@ pub fn check_own_key(base_url: &str, model: &str, api_key: &str, timeout: Durati
     // ③ 工具调用。本机模型空 key 时跳过：很多本地模型没开 function calling，
     // 但用它聊天完全正常，不该因此把整条安装卡住。
     if key_required || !api_key.trim().is_empty() {
-        let t2 = std::time::Instant::now();
         let tools = serde_json::json!([{
             "type": "function",
             "function": {
@@ -752,60 +981,63 @@ pub fn check_own_key(base_url: &str, model: &str, api_key: &str, timeout: Durati
                 }
             }
         }]);
-        let tool_body = serde_json::json!({
-            "model": model,
-            "messages": [{"role": "user", "content": "查一下 600519 现在的股价。你必须调用工具，不要凭记忆回答。"}],
-            "tools": tools,
-            "tool_choice": "auto",
-            "max_tokens": 256,
-        });
-        let tool_item = match crate::http::post_json(
-            &format!("{base}/chat/completions"),
-            &[("Authorization", &auth)],
-            &tool_body,
-            timeout,
-        ) {
-            Ok(r) if r.ok() => {
-                let names = tool_call_names(&r.json().unwrap_or(serde_json::Value::Null));
-                if names.iter().any(|n| n == "hunter_setup_probe_quote") {
-                    ProbeItem {
-                        ok: true,
-                        skipped: false,
-                        message: "模型正确调用了工具。".into(),
-                        elapsed_ms: t2.elapsed().as_millis() as u64,
-                    }
-                } else if names.is_empty() {
-                    ProbeItem {
-                        ok: false,
-                        skipped: false,
-                        message: "模型没有调用工具，直接用文字回答了。行情、K 线与深度分析都依赖工具调用，这个模型用不了。".into(),
-                        elapsed_ms: t2.elapsed().as_millis() as u64,
-                    }
-                } else {
-                    ProbeItem {
-                        ok: false,
-                        skipped: false,
-                        message: format!(
-                            "模型调用了工具，但名字不对（{}）。这通常说明网关改写了工具定义。",
-                            names.join(", ")
-                        ),
-                        elapsed_ms: t2.elapsed().as_millis() as u64,
+        let tool_item = retry_probe("工具调用", PROBE_MAX_RETRIES, deadline, |_| {
+            let t2 = Instant::now();
+            let to = remaining_timeout(req_timeout, deadline);
+            let tool_body = serde_json::json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "查一下 600519 现在的股价。你必须调用工具，不要凭记忆回答。"}],
+                "tools": tools,
+                "tool_choice": "auto",
+                "max_tokens": 256,
+            });
+            match crate::http::post_json(
+                &format!("{base}/chat/completions"),
+                &[("Authorization", &auth)],
+                &tool_body,
+                to,
+            ) {
+                Ok(r) if r.ok() => {
+                    let names = tool_call_names(&r.json().unwrap_or(serde_json::Value::Null));
+                    let ms = t2.elapsed().as_millis() as u64;
+                    if names.iter().any(|n| n == "hunter_setup_probe_quote") {
+                        ProbeItem::passed("模型正确调用了工具。".into(), ms)
+                    } else if names.is_empty() {
+                        // 模型这次没调，可能下次会调 —— 可重试。
+                        ProbeItem::failed(
+                            "模型没有调用工具，直接用文字回答了。行情、K 线与深度分析都依赖工具调用，这个模型用不了。".into(),
+                            ms,
+                            true,
+                        )
+                    } else {
+                        // 调了但名字不对，通常是网关改写了工具定义，重试也不会变。
+                        ProbeItem::failed(
+                            format!(
+                                "模型调用了工具，但名字不对（{}）。这通常说明网关改写了工具定义。",
+                                names.join(", ")
+                            ),
+                            ms,
+                            false,
+                        )
                     }
                 }
+                Ok(r) if retryable_status(r.status) => ProbeItem::failed(
+                    format!("{} 返回 HTTP {}：{}", host, r.status, first_line(&r.body)),
+                    t2.elapsed().as_millis() as u64,
+                    true,
+                ),
+                Ok(r) => ProbeItem::failed(
+                    format!("{} 返回 HTTP {}：{}", host, r.status, first_line(&r.body)),
+                    t2.elapsed().as_millis() as u64,
+                    false,
+                ),
+                Err(e) => ProbeItem::failed(
+                    format!("工具调用请求失败：{}", e.msg),
+                    t2.elapsed().as_millis() as u64,
+                    true,
+                ),
             }
-            Ok(r) => ProbeItem {
-                ok: false,
-                skipped: false,
-                message: format!("{} 返回 HTTP {}：{}", host, r.status, first_line(&r.body)),
-                elapsed_ms: t2.elapsed().as_millis() as u64,
-            },
-            Err(e) => ProbeItem {
-                ok: false,
-                skipped: false,
-                message: format!("工具调用请求失败：{}", e.msg),
-                elapsed_ms: t2.elapsed().as_millis() as u64,
-            },
-        };
+        });
         let ok = connectivity.ok && chat.ok && tool_item.ok;
         let message = if ok {
             "三项检测通过：连通、对话、工具调用。".to_string()
@@ -1218,6 +1450,156 @@ mod tests {
             serde_json::from_str(r#"{"choices":[{"message":{"content":"600519 是 1500"}}]}"#)
                 .unwrap();
         assert!(tool_call_names(&none).is_empty());
+    }
+
+    #[test]
+    fn 可重试状态码只覆盖临时故障() {
+        for s in [408, 425, 429, 500, 502, 503, 504] {
+            assert!(retryable_status(s), "HTTP {s} 应该可重试");
+        }
+        for s in [400, 401, 403, 404, 409, 422] {
+            assert!(!retryable_status(s), "HTTP {s} 是答案，不该重试");
+        }
+    }
+
+    #[test]
+    fn 对话正文解析接受正文与推理内容() {
+        let content: serde_json::Value =
+            serde_json::from_str(r#"{"choices":[{"message":{"content":"  收到  "}}]}"#).unwrap();
+        assert_eq!(parse_chat_body(&content), ChatBody::Content("收到".into()));
+
+        // 推理模型：content 为空、reasoning_content 非空 —— 对话仍然可达
+        let reasoning: serde_json::Value = serde_json::from_str(
+            r#"{"choices":[{"message":{"content":"","reasoning_content":"让我想一想"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_chat_body(&reasoning),
+            ChatBody::Reasoning("让我想一想".into())
+        );
+
+        // 两个都为空：这是可重试的「预算被吃光」，不是通过
+        let empty: serde_json::Value =
+            serde_json::from_str(r#"{"choices":[{"message":{"content":"   "}}]}"#).unwrap();
+        assert_eq!(parse_chat_body(&empty), ChatBody::Empty);
+        assert_eq!(
+            parse_chat_body(&serde_json::Value::Null),
+            ChatBody::Empty,
+            "没有 choices 时不能当成功"
+        );
+    }
+
+    #[test]
+    fn 单项重试最多四次尝试且最终原因取最后一次() {
+        let mut calls = 0;
+        let r = retry_probe_with(
+            "对话",
+            PROBE_MAX_RETRIES,
+            Instant::now() + Duration::from_secs(60),
+            |_| {
+                calls += 1;
+                ProbeItem::failed(format!("第 {calls} 次 HTTP 503"), 3, true)
+            },
+            |_| {},
+        );
+        assert_eq!(calls, 4, "首次 + 3 次重试");
+        assert!(!r.ok);
+        assert!(
+            r.message
+                .starts_with("已自动重试 3 次仍未通过：第 4 次 HTTP 503"),
+            "{}",
+            r.message
+        );
+    }
+
+    #[test]
+    fn 不可重试的失败只发一次() {
+        let mut calls = 0;
+        let r = retry_probe_with(
+            "对话",
+            PROBE_MAX_RETRIES,
+            Instant::now() + Duration::from_secs(60),
+            |_| {
+                calls += 1;
+                ProbeItem::failed("401 key 不对".into(), 5, false)
+            },
+            |_| {},
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(r.message, "401 key 不对", "不该把「已重试」加到确定失败上");
+    }
+
+    #[test]
+    fn 重试成功时消息保持原样() {
+        let mut calls = 0;
+        let r = retry_probe_with(
+            "工具调用",
+            PROBE_MAX_RETRIES,
+            Instant::now() + Duration::from_secs(60),
+            |i| {
+                calls += 1;
+                if i < 2 {
+                    ProbeItem::failed("模型这次没调工具".into(), 9, true)
+                } else {
+                    ProbeItem::passed("模型正确调用了工具。".into(), 11)
+                }
+            },
+            |_| {},
+        );
+        assert_eq!(calls, 3);
+        assert!(r.ok);
+        assert_eq!(
+            r.message, "模型正确调用了工具。",
+            "UI 不该出现「重试了 N 次」"
+        );
+    }
+
+    #[test]
+    fn 总时长到点就不再重试() {
+        let past = Instant::now() - Duration::from_secs(1);
+        let mut calls = 0;
+        let r = retry_probe_with(
+            "工具调用",
+            PROBE_MAX_RETRIES,
+            past,
+            |_| {
+                calls += 1;
+                ProbeItem::failed("超时".into(), 2, true)
+            },
+            |_| {},
+        );
+        assert_eq!(calls, 1, "总预算已过，不再发第二次");
+        assert!(
+            r.message.starts_with("未重试（已达到总时长上限）"),
+            "{}",
+            r.message
+        );
+
+        // 读列表只重试 2 次（共 3 次尝试）
+        let mut list_calls = 0;
+        let _ = retry_probe_with(
+            "读取模型列表",
+            LIST_MAX_RETRIES,
+            Instant::now() + Duration::from_secs(60),
+            |_| {
+                list_calls += 1;
+                ProbeItem::failed("503".into(), 1, true)
+            },
+            |_| {},
+        );
+        assert_eq!(list_calls, 3);
+    }
+
+    #[test]
+    fn 单次请求超时压到十二秒() {
+        assert_eq!(
+            probe_timeout(Duration::from_secs(30)),
+            Duration::from_secs(12)
+        );
+        assert_eq!(
+            probe_timeout(Duration::from_millis(1)),
+            Duration::from_millis(1)
+        );
     }
 
     #[test]
